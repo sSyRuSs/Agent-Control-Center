@@ -26,6 +26,10 @@ const kindLabels = {
   appServer: 'App Server',
 };
 
+export function providerLabel(provider) {
+  return String(provider || '').toLowerCase() === 'antigravity' ? 'Antigravity' : 'Codex';
+}
+
 export function activityKindLabel(kind) {
   if (!kind) return 'Event';
   return kindLabels[kind] || kind
@@ -44,6 +48,7 @@ export function groupAdjacentActivity(events) {
     const critical = new Set(['session', 'status', 'turn', 'approval', 'error']);
     const sameStream = previous
       && previous.role === event.role
+      && (previous.provider || 'codex') === (event.provider || 'codex')
       && previous.kind === event.kind
       && Boolean(previous.threadId)
       && previous.threadId === event.threadId
@@ -58,6 +63,7 @@ export function groupAdjacentActivity(events) {
       key: String(event.id),
       id: event.id,
       role: event.role,
+      provider: event.provider || 'codex',
       kind: event.kind,
       threadId: event.threadId,
       newestAt: event.at,

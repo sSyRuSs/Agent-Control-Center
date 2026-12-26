@@ -12,3 +12,11 @@
 .cancelling-note{display:flex;gap:7px;align-items:flex-start;margin-top:12px;padding:9px;border:1px solid #725d36;border-radius:7px;background:#332b20;color:#e5bd76;font-size:9px;line-height:1.45}
 .light .cancelling-note{background:#fff8e8}
 .cancelling-note svg{flex:none;animation:spin 1s linear infinite}
+.plan-form select{border:1px solid var(--border);background:var(--surface2);color:var(--text);border-radius:7px;padding:9px 10px;font-size:11px;outline:none}
+.plan-form select:focus{border-color:var(--accent)}
+.plan-form select:disabled{opacity:.65}
+.provider-notice{display:flex;gap:9px;align-items:flex-start;margin-top:12px;padding:10px 12px;border:1px solid #5a4685;border-radius:8px;background:#241c3a;color:#d6c8ff;font-size:10px;line-height:1.45}
+.provider-notice svg{flex:none;margin-top:1px;color:#b8a2ff}
+.light .provider-notice{border-color:#b8a6e6;background:#f3efff;color:#4a338c}
+.light .provider-notice svg{color:#5a41a8}
+

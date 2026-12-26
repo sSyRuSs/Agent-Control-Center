@@ -1,4 +1,28 @@
 export const taskRoles = ['planner', 'coder', 'mobile-dev', 'tester', 'reviewer', 'human'];
+export const planProviders = ['codex', 'antigravity'];
+
+export function effectiveProviderStatus(snapshot, provider = 'codex') {
+  const key = provider || 'codex';
+  const entry = snapshot?.providerStatuses?.[key];
+  if (entry && typeof entry.available === 'boolean') {
+    return { available: entry.available, message: entry.message || '' };
+  }
+  return {
+    available: Boolean(snapshot?.executionAvailable),
+    message: snapshot?.connectionMessage || '',
+  };
+}
+
+export function canSaveRoleModel(role, draft, selectedModel) {
+  if (!role?.editable || !draft || !selectedModel) return false;
+  const dirty = draft.model !== role.model || draft.effort !== role.effort;
+  if (!dirty) return false;
+  const efforts = Array.isArray(selectedModel.efforts) ? selectedModel.efforts : [];
+  if (efforts.length === 0) {
+    return draft.effort === '' || draft.effort === undefined;
+  }
+  return Boolean(draft.effort && efforts.includes(draft.effort));
+}
 
 export function createSoftwareTemplate(objective = '') {
   const work = objective.trim() || 'Implement the approved requirement';
@@ -17,6 +41,9 @@ export function parseDependencies(value) {
 
 export function validateAutopilotInput(input) {
   const errors = [];
+  if (input.provider !== undefined && input.provider !== null && !planProviders.includes(input.provider)) {
+    errors.push(`Unsupported provider: ${input.provider}. Choose codex or antigravity.`);
+  }
   if (!input.title?.trim()) errors.push('Plan title is required.');
   if (!input.objective?.trim()) errors.push('Requirement is required.');
   if (!input.workspace?.trim()) errors.push('Workspace path is required.');

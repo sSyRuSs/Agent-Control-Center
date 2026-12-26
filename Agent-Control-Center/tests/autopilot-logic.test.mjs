@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { allowedPlanActions, buildGateInvocation, buildQuestionAnswers, createSoftwareTemplate, humanRequestIdentity, humanRequestKind, parseDependencies, structuredGateActions, validateAutopilotInput } from '../src/autopilot-logic.js';
+import { allowedPlanActions, buildGateInvocation, buildQuestionAnswers, canSaveRoleModel, createSoftwareTemplate, effectiveProviderStatus, humanRequestIdentity, humanRequestKind, parseDependencies, planProviders, structuredGateActions, validateAutopilotInput } from '../src/autopilot-logic.js';
 
 const valid = () => ({
+  provider: 'codex',
   title: 'Feature', objective: 'Build feature', workspace: 'C:\\repo',
   limits: { maxAttempts: 2, maxRuntimeMinutes: 90, maxTokens: 100000, maxParallel: 1 },
   tasks: createSoftwareTemplate('Build feature'),
@@ -88,4 +89,41 @@ test('human final gate keeps approve and retry separate from rejection', () => {
   assert.deepEqual(buildGateInvocation('plan-1', 'human-review', 'accepted', actions[0].action).args, {
     planId: 'plan-1', taskId: 'human-review', response: 'accepted', approve: true, retry: false,
   });
+});
+
+test('validateAutopilotInput accepts codex and antigravity and rejects unknown providers', () => {
+  assert.deepEqual(planProviders, ['codex', 'antigravity']);
+  assert.deepEqual(validateAutopilotInput({ ...valid(), provider: 'codex' }), []);
+  assert.deepEqual(validateAutopilotInput({ ...valid(), provider: 'antigravity' }), []);
+  assert.deepEqual(validateAutopilotInput({ ...valid(), provider: undefined }), []);
+  const invalid = validateAutopilotInput({ ...valid(), provider: 'unknown-cli' });
+  assert.ok(invalid.some(msg => msg.toLowerCase().includes('provider')));
+});
+
+test('effectiveProviderStatus reads per-provider availability and falls back cleanly', () => {
+  const snapshot = {
+    executionAvailable: false,
+    connectionMessage: 'Codex missing',
+    providerStatuses: {
+      codex: { available: false, message: 'Codex missing' },
+      antigravity: { available: true, message: 'agy ready' },
+    },
+  };
+  assert.deepEqual(effectiveProviderStatus(snapshot, 'antigravity'), { available: true, message: 'agy ready' });
+  assert.deepEqual(effectiveProviderStatus(snapshot, 'codex'), { available: false, message: 'Codex missing' });
+  assert.deepEqual(
+    effectiveProviderStatus({ executionAvailable: true, connectionMessage: 'legacy ready' }, 'codex'),
+    { available: true, message: 'legacy ready' },
+  );
+});
+
+test('canSaveRoleModel supports effortless models and validates effort-bearing models', () => {
+  const role = { editable: true, model: 'old', effort: 'high' };
+  const orch = { id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)', efforts: [], defaultEffort: '' };
+  const neon = { id: 'gemini-4-neon-high', label: 'Gemini Neon', efforts: ['high', 'xhigh'], defaultEffort: 'high' };
+  assert.equal(canSaveRoleModel(role, { model: orch.id, effort: '' }, orch), true);
+  assert.equal(canSaveRoleModel(role, { model: orch.id, effort: 'high' }, orch), false);
+  assert.equal(canSaveRoleModel(role, { model: neon.id, effort: 'xhigh' }, neon), true);
+  assert.equal(canSaveRoleModel(role, { model: neon.id, effort: 'ultra' }, neon), false);
+  assert.equal(canSaveRoleModel({ ...role, editable: false }, { model: orch.id, effort: '' }, orch), false);
 });

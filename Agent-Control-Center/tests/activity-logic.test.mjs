@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activityKindLabel, groupAdjacentActivity, mergeActivity, prepareForegroundActivityRequest, shouldAcceptActivityResponse } from '../src/activity-logic.js';
+import { activityKindLabel, groupAdjacentActivity, mergeActivity, prepareForegroundActivityRequest, providerLabel, shouldAcceptActivityResponse } from '../src/activity-logic.js';
 
 test('a filter generation rejects a delayed response from an older filter', () => {
   const delayedRequest = 4;
@@ -51,4 +51,10 @@ test('groups do not merge unknown streams, distant events, or distinct critical 
     { id: 3, at: '2026-10-19T00:59:58Z', role: 'Planner', threadId: 'a', kind: 'status', text: 'done' },
   ];
   assert.equal(groupAdjacentActivity(events).length, events.length);
+});
+
+test('providerLabel formats codex and antigravity cleanly', () => {
+  assert.equal(providerLabel('antigravity'), 'Antigravity');
+  assert.equal(providerLabel('codex'), 'Codex');
+  assert.equal(providerLabel(''), 'Codex');
 });

@@ -4,12 +4,14 @@
 
 /* Readable activity groups and freshness states. */
 .workflow-role.stale span,.workflow-role.unknown span{color:var(--faint)}
-.activity-summary{grid-template-columns:145px 110px 105px minmax(0,1fr) auto 18px}
+.workflow-event{grid-template-columns:125px auto 80px minmax(0,1fr);align-items:baseline}
+.activity-summary{grid-template-columns:140px auto 105px 105px minmax(0,1fr) auto 18px}
 .event-count{font:700 9px 'Space Grotesk';color:var(--faint);border:1px solid var(--border);border-radius:12px;padding:4px 7px;white-space:nowrap}
 .activity-detail small{color:var(--faint)}
 .activity-group-events{align-items:start}
 .activity-group-events ol{margin:0;padding-left:18px;display:grid;gap:8px}
 .activity-group-events li{padding-left:3px;color:var(--muted)}
 .activity-group-events li time{display:block;color:var(--faint);font-size:9px;margin-bottom:2px}
-@media(max-width:900px){.activity-summary{grid-template-columns:125px 90px minmax(0,1fr) auto 18px}}
+@media(max-width:900px){.activity-summary{grid-template-columns:120px auto 90px minmax(0,1fr) auto 18px}}
 @media(max-width:600px){.activity-summary{grid-template-columns:minmax(0,1fr) auto 18px}.activity-summary p{grid-column:1/3}}
+

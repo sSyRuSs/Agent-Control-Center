@@ -1,5 +1,12 @@
-import type { AutopilotPlan, PlanInput, PlanTask } from './AutopilotPage';
+import type { AutopilotPlan, AutopilotProvider, AutopilotSnapshot, PlanInput, PlanTask, ProviderAvailability } from './AutopilotPage';
 export const taskRoles: readonly string[];
+export const planProviders: readonly AutopilotProvider[];
+export function effectiveProviderStatus(snapshot: Pick<AutopilotSnapshot, 'executionAvailable' | 'connectionMessage' | 'providerStatuses'> | null | undefined, provider?: AutopilotProvider): ProviderAvailability;
+export function canSaveRoleModel(
+  role: { editable: boolean; model: string; effort: string } | undefined,
+  draft: { model: string; effort: string } | undefined,
+  selectedModel: { id: string; efforts: string[] } | undefined,
+): boolean;
 export function createSoftwareTemplate(objective?: string): PlanTask[];
 export function parseDependencies(value: string): string[];
 export function validateAutopilotInput(input: PlanInput): string[];
