@@ -1,5 +1,6 @@
 param(
-    [string]$ResearchWorkspace = 'C:\Users\ADMIN\Documents\Codex\2026-09-19\referenced-chatgpt-conversation-this-is-an\outputs\Research-Team'
+    [Parameter(Mandatory = $true)]
+    [string]$ResearchWorkspace
 )
 
 $monitorExe = Join-Path $PSScriptRoot 'src-tauri\target\release\agent-control-center.exe'

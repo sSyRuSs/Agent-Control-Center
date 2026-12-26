@@ -20,3 +20,6 @@
 # OS/editor files
 .DS_Store
 Thumbs.db
+
+# Release binaries (publish via GitHub Releases, not Git)
+*.exe
