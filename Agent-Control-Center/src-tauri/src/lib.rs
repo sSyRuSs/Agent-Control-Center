@@ -10,22 +10,25 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{BufRead, BufReader, Seek, SeekFrom},
-    path::PathBuf,
+    io::{self, BufRead, BufReader, Seek, SeekFrom},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{Emitter, Manager};
 use walkdir::WalkDir;
+
+const MAX_MONITOR_LINE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct AgentState {
     team: String,
     role: String,
+    provider: String,
     thread_id: String,
     model: String,
     status: String,
@@ -58,6 +61,7 @@ struct Activity {
     role: String,
     kind: String,
     text: String,
+    provider: String,
 }
 
 #[derive(Deserialize)]
@@ -67,6 +71,8 @@ struct ActivityFilter {
     role: Option<String>,
     kind: Option<String>,
     query: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
     before_id: Option<i64>,
     limit: Option<i64>,
 }
@@ -97,14 +103,33 @@ struct ResearchMetrics {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct ProviderStatus {
+    provider: String,
+    label: String,
+    connected: bool,
+    source: String,
+}
+
+#[derive(Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct TokenTotals {
+    input: u64,
+    output: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Snapshot {
     connection: String,
     source: String,
+    providers: Vec<ProviderStatus>,
     agents: Vec<AgentState>,
+    agents_by_provider: HashMap<String, Vec<AgentState>>,
     activity: Vec<Activity>,
     research: ResearchMetrics,
     total_input: u64,
     total_output: u64,
+    tokens_by_provider: HashMap<String, TokenTotals>,
     updated_at: u64,
 }
 
@@ -118,10 +143,13 @@ struct Monitor {
     agent_token_records: HashSet<String>,
     observed_input_tokens: u64,
     observed_output_tokens: u64,
+    observed_tokens_by_provider: HashMap<String, TokenTotals>,
     activity: Vec<Activity>,
     db: Connection,
-    next_id: i64,
     source_dir: PathBuf,
+    antigravity_dirs: Vec<PathBuf>,
+    antigravity_events_file: Option<PathBuf>,
+    research_cache: Mutex<Option<(PathBuf, u64, ResearchMetrics)>>,
 }
 
 fn timestamp() -> u64 {
@@ -178,11 +206,11 @@ fn normalize_role(raw: &str) -> String {
         "Paper Writer"
     } else if s.contains("academic_reviewer") || s.contains("academic-reviewer") {
         "Academic Reviewer"
-    } else if s == "mobile-dev" || s == "mobile_dev" {
+    } else if s == "mobile-dev" || s == "mobile_dev" || s.contains("mobile") {
         "Mobile Dev"
-    } else if s.contains("coder") {
+    } else if s.contains("coder") || s.contains("implement") {
         "Coder"
-    } else if s.contains("tester") {
+    } else if s.contains("tester") || s.contains("test") {
         "Tester"
     } else if s.contains("reviewer") || s.contains("review") {
         "Reviewer"
@@ -255,12 +283,17 @@ fn delegated_role(value: &Value) -> Option<String> {
         "agent_type",
         "agent_role",
         "role",
+        "Role",
+        "TypeName",
         "task_name",
         "agent_name",
         "target",
     ] {
         let raw = field(value, field_name);
-        let leaf = raw.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(raw);
+        if raw.is_empty() {
+            continue;
+        }
+        let leaf = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
         let normalized = leaf.to_ascii_lowercase().replace('_', "-");
         let role = match normalized.as_str() {
             "planner" => "Planner",
@@ -288,7 +321,9 @@ fn delegated_identity(value: &Value) -> Option<String> {
         "target",
         "agent_role",
         "role",
+        "Role",
         "agent_type",
+        "TypeName",
     ] {
         let raw = field(value, field_name);
         if raw.is_empty() {
@@ -327,15 +362,33 @@ fn normalize_agent_status(value: &Value) -> Option<&'static str> {
         "idle" => Some("idle"),
         "working" | "running" | "active" => Some("working"),
         "waiting" | "pending" => Some("waiting"),
-        "blocked" => Some("blocked"),
+        "blocked" | "canceled" | "cancelled" | "interrupted" => Some("blocked"),
         "failed" | "error" | "errored" => Some("failed"),
-        "done" | "complete" | "completed" | "finished" => Some("done"),
+        "done" | "complete" | "completed" | "finished" | "success" => Some("done"),
         _ => None,
     }
 }
 
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
 fn rfc3339_order_key(value: &str) -> Option<i128> {
-    fn number(bytes: &[u8]) -> Option<i64> {
+    fn unsigned_digits(bytes: &[u8]) -> Option<i64> {
+        if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
         std::str::from_utf8(bytes).ok()?.parse().ok()
     }
     let bytes = value.as_bytes();
@@ -348,14 +401,15 @@ fn rfc3339_order_key(value: &str) -> Option<i128> {
     {
         return None;
     }
-    let mut year = number(&bytes[0..4])?;
-    let month = number(&bytes[5..7])?;
-    let day = number(&bytes[8..10])?;
-    let hour = number(&bytes[11..13])?;
-    let minute = number(&bytes[14..16])?;
-    let second = number(&bytes[17..19])?;
+    let raw_year = unsigned_digits(&bytes[0..4])?;
+    let month = unsigned_digits(&bytes[5..7])?;
+    let day = unsigned_digits(&bytes[8..10])?;
+    let hour = unsigned_digits(&bytes[11..13])?;
+    let minute = unsigned_digits(&bytes[14..16])?;
+    let second = unsigned_digits(&bytes[17..19])?;
     if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+        || day < 1
+        || day > days_in_month(raw_year, month)
         || hour > 23
         || minute > 59
         || second > 60
@@ -382,8 +436,8 @@ fn rfc3339_order_key(value: &str) -> Option<i128> {
         Some(sign @ (b'+' | b'-'))
             if cursor + 6 == bytes.len() && bytes.get(cursor + 3) == Some(&b':') =>
         {
-            let hours = number(&bytes[cursor + 1..cursor + 3])?;
-            let minutes = number(&bytes[cursor + 4..cursor + 6])?;
+            let hours = unsigned_digits(&bytes[cursor + 1..cursor + 3])?;
+            let minutes = unsigned_digits(&bytes[cursor + 4..cursor + 6])?;
             if hours > 23 || minutes > 59 {
                 return None;
             }
@@ -396,6 +450,7 @@ fn rfc3339_order_key(value: &str) -> Option<i128> {
         }
         _ => return None,
     };
+    let mut year = raw_year;
     year -= i64::from(month <= 2);
     let era = year.div_euclid(400);
     let year_of_era = year - era * 400;
@@ -460,6 +515,57 @@ fn paths_to_scan(paths: Vec<PathBuf>, tracked: &HashMap<PathBuf, u64>) -> Vec<Pa
         .collect()
 }
 
+/// Reads one complete newline-terminated line up to `max_bytes` without failing on
+/// invalid UTF-8. Returns `Ok(None)` at EOF or if the trailing bytes lack `\n`
+/// (a partial line still being written). Returns `Ok(Some((raw_bytes, lossy_text)))`.
+fn read_complete_lossy_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<(usize, String)>> {
+    let limit = max_bytes.max(1);
+    let mut kept = Vec::new();
+    let mut total_consumed = 0usize;
+    let mut saw_newline = false;
+
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        let newline_pos = available.iter().position(|b| *b == b'\n');
+        let consume_len = match newline_pos {
+            Some(pos) => pos + 1,
+            None => available.len(),
+        };
+        let slice = match newline_pos {
+            Some(pos) => &available[..pos],
+            None => available,
+        };
+        if kept.len() < limit {
+            let remaining = limit - kept.len();
+            let take = slice.len().min(remaining);
+            kept.extend_from_slice(&slice[..take]);
+        }
+        reader.consume(consume_len);
+        total_consumed += consume_len;
+        if newline_pos.is_some() {
+            saw_newline = true;
+            break;
+        }
+    }
+
+    if !saw_newline {
+        return Ok(None);
+    }
+    if kept.last() == Some(&b'\r') {
+        kept.pop();
+    }
+    Ok(Some((
+        total_consumed,
+        String::from_utf8_lossy(&kept).into_owned(),
+    )))
+}
+
 /// Produces a deterministic, non-sensitive identifier for one stored activity row.
 /// The source log has no universal event id, so this lets rescans and app restarts
 /// preserve history without adding the same metadata event again.
@@ -472,35 +578,135 @@ fn event_key(at: &str, thread: &str, role: &str, kind: &str, message: &str) -> S
     format!("{hash:016x}")
 }
 
+fn default_antigravity_brain_dirs() -> Vec<PathBuf> {
+    if let Some(raw) = std::env::var_os("AGENT_CONTROL_ANTIGRAVITY_HOMES") {
+        let mut dirs = Vec::new();
+        for entry in std::env::split_paths(&raw) {
+            if !entry.as_os_str().is_empty() {
+                dirs.push(entry);
+            }
+        }
+        if !dirs.is_empty() {
+            return dirs;
+        }
+    }
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let gemini = home.join(".gemini");
+    vec![
+        gemini.join("antigravity").join("brain"),
+        gemini.join("antigravity-cli").join("brain"),
+        gemini.join("antigravity-ide").join("brain"),
+    ]
+}
+
+fn init_sqlite_schema(db: &Connection) -> Result<(), String> {
+    db.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;",
+    )
+    .map_err(|e| e.to_string())?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            at TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            text TEXT NOT NULL,
+            event_key TEXT,
+            provider TEXT NOT NULL DEFAULT 'codex'
+        );
+        CREATE INDEX IF NOT EXISTS events_at ON events(at);",
+    )
+    .map_err(|e| e.to_string())?;
+    let user_version: i64 = db
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap_or(0);
+    if user_version < 2 {
+        let _ = db.execute_batch("ALTER TABLE events ADD COLUMN event_key TEXT");
+        db.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS events_event_key ON events(event_key) WHERE event_key IS NOT NULL;",
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    if user_version < 3 {
+        let _ = db.execute_batch(
+            "ALTER TABLE events ADD COLUMN provider TEXT NOT NULL DEFAULT 'codex'",
+        );
+        db.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS events_event_key ON events(event_key) WHERE event_key IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS events_role_kind_id ON events(role, kind, id DESC);
+             CREATE INDEX IF NOT EXISTS events_provider_id ON events(provider, id DESC);
+             PRAGMA user_version = 3;",
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 impl Monitor {
-    fn new() -> Result<Self, String> {
-        let codex = std::env::var_os("CODEX_HOME")
+    fn new_lenient() -> Self {
+        let codex_sessions = std::env::var_os("CODEX_HOME")
             .map(PathBuf::from)
             .or_else(|| dirs::home_dir().map(|p| p.join(".codex")))
-            .ok_or("Cannot locate Codex home")?;
-        let app = dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from(".codex"))
+            .join("sessions");
+        let app_dir = dirs::data_local_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join("AgentControlCenter");
-        fs::create_dir_all(&app).map_err(|e| e.to_string())?;
-        Self::open(codex.join("sessions"), app.join("history.sqlite3"))
+        let _ = fs::create_dir_all(&app_dir);
+        let agy_dirs = default_antigravity_brain_dirs();
+        let agy_events_file = Some(app_dir.join("antigravity-events.jsonl"));
+        Self::open_with_sources(
+            codex_sessions.clone(),
+            agy_dirs.clone(),
+            agy_events_file.clone(),
+            app_dir.join("history.sqlite3"),
+        )
+        .unwrap_or_else(|_| {
+            let db = Connection::open_in_memory().expect("in-memory SQLite unavailable");
+            let _ = init_sqlite_schema(&db);
+            Self::from_connection(codex_sessions, agy_dirs, agy_events_file, db)
+        })
     }
 
+    #[cfg(test)]
     fn open(source_dir: PathBuf, db_path: PathBuf) -> Result<Self, String> {
+        Self::open_with_sources(source_dir, Vec::new(), None, db_path)
+    }
+
+    fn open_with_sources(
+        source_dir: PathBuf,
+        antigravity_dirs: Vec<PathBuf>,
+        antigravity_events_file: Option<PathBuf>,
+        db_path: PathBuf,
+    ) -> Result<Self, String> {
         let db = Connection::open(db_path).map_err(|e| e.to_string())?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, thread_id TEXT NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, event_key TEXT); CREATE INDEX IF NOT EXISTS events_at ON events(at);").map_err(|e| e.to_string())?;
-        // Existing V1 databases predate event_key. The migration is additive and safe to
-        // retry, which lets already-installed users retain their history.
-        let _ = db.execute_batch("ALTER TABLE events ADD COLUMN event_key TEXT");
-        db.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS events_event_key ON events(event_key) WHERE event_key IS NOT NULL;")
-            .map_err(|e| e.to_string())?;
-        let next_id = db
-            .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |row| {
-                row.get(0)
-            })
-            .map_err(|e| e.to_string())?;
-        let mut activity = Vec::new();
-        let mut rows = db
-            .prepare("SELECT id, at, thread_id, role, kind, text FROM (SELECT id, at, thread_id, role, kind, text FROM events ORDER BY id DESC LIMIT 120) ORDER BY id ASC")
+        init_sqlite_schema(&db)?;
+        Ok(Self::from_connection(
+            source_dir,
+            antigravity_dirs,
+            antigravity_events_file,
+            db,
+        ))
+    }
+
+    fn from_connection(
+        source_dir: PathBuf,
+        antigravity_dirs: Vec<PathBuf>,
+        antigravity_events_file: Option<PathBuf>,
+        db: Connection,
+    ) -> Self {
+        let activity = db
+            .prepare(
+                "SELECT id, at, thread_id, role, kind, text, provider FROM (
+                    SELECT id, at, thread_id, role, kind, text, provider
+                    FROM events ORDER BY id DESC LIMIT 120
+                 ) ORDER BY id ASC",
+            )
             .and_then(|mut statement| {
                 let rows = statement.query_map([], |row| {
                     Ok(Activity {
@@ -510,13 +716,13 @@ impl Monitor {
                         role: row.get(3)?,
                         kind: row.get(4)?,
                         text: row.get(5)?,
+                        provider: row.get(6)?,
                     })
                 })?;
                 rows.collect::<Result<Vec<_>, _>>()
             })
-            .map_err(|e| e.to_string())?;
-        activity.append(&mut rows);
-        Ok(Self {
+            .unwrap_or_default();
+        Self {
             files: HashMap::new(),
             ignored: HashSet::new(),
             agents: HashMap::new(),
@@ -526,33 +732,51 @@ impl Monitor {
             agent_token_records: HashSet::new(),
             observed_input_tokens: 0,
             observed_output_tokens: 0,
+            observed_tokens_by_provider: HashMap::new(),
             activity,
             db,
-            next_id,
             source_dir,
-        })
+            antigravity_dirs,
+            antigravity_events_file,
+            research_cache: Mutex::new(None),
+        }
     }
+
+    #[cfg(test)]
     fn record(&mut self, at: &str, thread: &str, role: &str, kind: &str, message: &str) {
+        self.record_with_provider(at, thread, role, kind, message, "codex");
+    }
+
+    fn record_with_provider(
+        &mut self,
+        at: &str,
+        thread: &str,
+        role: &str,
+        kind: &str,
+        message: &str,
+        provider: &str,
+    ) {
         let msg = short(message, 180);
         if msg.is_empty() {
             return;
         }
         let key = event_key(at, thread, role, kind, &msg);
         let inserted = self.db.execute(
-            "INSERT OR IGNORE INTO events(at,thread_id,role,kind,text,event_key) VALUES (?1,?2,?3,?4,?5,?6)",
-            params![at, thread, role, kind, msg, key],
+            "INSERT OR IGNORE INTO events(at,thread_id,role,kind,text,event_key,provider) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![at, thread, role, kind, msg, key, provider],
         );
         if inserted.unwrap_or(0) == 0 {
             return;
         }
-        self.next_id = self.db.last_insert_rowid();
+        let row_id = self.db.last_insert_rowid();
         self.activity.push(Activity {
-            id: self.next_id,
+            id: row_id,
             at: at.into(),
             thread_id: thread.into(),
             role: role.into(),
             kind: kind.into(),
             text: msg,
+            provider: provider.into(),
         });
         if self.activity.len() > 120 {
             self.activity.drain(..self.activity.len() - 120);
@@ -561,16 +785,30 @@ impl Monitor {
 
     fn query_activity(&self, filter: ActivityFilter) -> Result<ActivityPage, String> {
         let permitted_roles = roles_for_team(&filter.team)?;
-        if let Some(role) = filter.role.as_deref() {
+        let requested_role = filter
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|role| !role.is_empty());
+        if let Some(role) = requested_role {
             if !permitted_roles.contains(&role) {
                 return Err("The selected role does not belong to the selected team".into());
+            }
+        }
+        let requested_provider = filter
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|provider| !provider.is_empty() && !provider.eq_ignore_ascii_case("all"));
+        if let Some(provider) = requested_provider {
+            if !matches!(provider, "codex" | "antigravity") {
+                return Err("Unsupported provider filter".into());
             }
         }
         let limit = filter.limit.unwrap_or(50).clamp(1, 100);
         let mut predicates = vec![format!(
             "role IN ({})",
-            std::iter::repeat("?")
-                .take(permitted_roles.len())
+            std::iter::repeat_n("?", permitted_roles.len())
                 .collect::<Vec<_>>()
                 .join(",")
         )];
@@ -578,13 +816,22 @@ impl Monitor {
             .into_iter()
             .map(|role| SqlValue::Text(role.into()))
             .collect();
-        if let Some(role) = filter.role.filter(|role| !role.is_empty()) {
+        if let Some(role) = requested_role {
             predicates.push("role = ?".into());
-            values.push(SqlValue::Text(role));
+            values.push(SqlValue::Text(role.into()));
         }
-        if let Some(kind) = filter.kind.filter(|kind| !kind.is_empty()) {
+        if let Some(provider) = requested_provider {
+            predicates.push("provider = ?".into());
+            values.push(SqlValue::Text(provider.into()));
+        }
+        if let Some(kind) = filter
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty())
+        {
             predicates.push("kind = ?".into());
-            values.push(SqlValue::Text(kind));
+            values.push(SqlValue::Text(kind.into()));
         }
         if let Some(query) = filter.query.filter(|query| !query.is_empty()) {
             predicates.push("LOWER(text) LIKE LOWER(?) ESCAPE '\\'".into());
@@ -596,7 +843,7 @@ impl Monitor {
         }
         values.push(SqlValue::Integer(limit + 1));
         let sql = format!(
-            "SELECT id, at, thread_id, role, kind, text FROM events WHERE {} ORDER BY id DESC LIMIT ?",
+            "SELECT id, at, thread_id, role, kind, text, provider FROM events WHERE {} ORDER BY id DESC LIMIT ?",
             predicates.join(" AND ")
         );
         let mut statement = self.db.prepare(&sql).map_err(|e| e.to_string())?;
@@ -609,6 +856,7 @@ impl Monitor {
                     role: row.get(3)?,
                     kind: row.get(4)?,
                     text: row.get(5)?,
+                    provider: row.get(6)?,
                 })
             })
             .map_err(|e| e.to_string())?
@@ -624,7 +872,7 @@ impl Monitor {
 
     /// Event rows retain their internal ingestion key for stable deduplication. Resolve
     /// it only when returning a response, so activity and workflow cards share the
-    /// public Codex session id without rewriting historical SQLite rows.
+    /// public session id without rewriting historical SQLite rows.
     fn visible_thread_id(&self, raw_thread_id: &str) -> String {
         self.agents
             .get(raw_thread_id)
@@ -653,18 +901,27 @@ impl Monitor {
         let key = format!("{parent_id}::delegated::{identity}");
         let team = parent.team.clone();
         let workspace = parent.workspace.clone();
+        let provider = if parent.provider.is_empty() {
+            "codex".to_owned()
+        } else {
+            parent.provider.clone()
+        };
         let child = self
             .agents
             .entry(key.clone())
             .or_insert_with(|| AgentState {
                 team,
                 role: role.into(),
+                provider: provider.clone(),
                 status: "waiting".into(),
                 workspace,
                 parent_id: parent_id.into(),
                 ..Default::default()
             });
         child.parent_id = parent_id.into();
+        if child.provider.is_empty() {
+            child.provider = provider.clone();
+        }
         // A dispatch confirms that a child was requested, but it does not prove the
         // child is still running. list_agents is the authoritative lifecycle source.
         let status_applied = observe_status(child, "waiting", at, "delegation");
@@ -677,7 +934,14 @@ impl Monitor {
             }
             child.detail = detail.into();
         }
-        self.record(at, &key, role, "delegation", "Delegated agent observed");
+        self.record_with_provider(
+            at,
+            &key,
+            role,
+            "delegation",
+            "Delegated agent observed",
+            &provider,
+        );
     }
 
     fn observe_agent_statuses(&mut self, parent_id: &str, value: &Value, at: &str) {
@@ -701,25 +965,69 @@ impl Monitor {
             }
             child.detail = "Observed by list_agents".into();
             let role = child.role.clone();
-            self.record(
+            let provider = if child.provider.is_empty() {
+                "codex".to_owned()
+            } else {
+                child.provider.clone()
+            };
+            self.record_with_provider(
                 at,
                 &key,
                 &role,
                 "status",
                 &format!("Agent status: {status}"),
+                &provider,
             );
         }
     }
+
+    fn credit_tokens(&mut self, provider: &str, record_key: &str, agent_id: Option<&str>, role: &str, input: u64, output: u64) {
+        if self.seen_token_records.insert(record_key.to_owned()) {
+            self.observed_input_tokens = self.observed_input_tokens.saturating_add(input);
+            self.observed_output_tokens = self.observed_output_tokens.saturating_add(output);
+            let entry = self
+                .observed_tokens_by_provider
+                .entry(provider.to_owned())
+                .or_default();
+            entry.input = entry.input.saturating_add(input);
+            entry.output = entry.output.saturating_add(output);
+        }
+        if let Some(id) = agent_id {
+            let is_codex_root = provider == "codex" && matches!(role, "Planner" | "Research Lead");
+            let agent_key = format!("{id}\u{1e}{record_key}");
+            if !is_codex_root && self.agent_token_records.insert(agent_key) {
+                if let Some(agent) = self.agents.get_mut(id) {
+                    agent.input_tokens = agent.input_tokens.saturating_add(input);
+                    agent.output_tokens = agent.output_tokens.saturating_add(output);
+                    agent.tokens_observed = true;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn ingest(&mut self, line: &str) {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return;
         };
-        let at = field(&v, "timestamp").to_owned();
-        let typ = field(&v, "type");
+        self.ingest_codex_value(&v, "");
+    }
+
+    fn ingest_codex_value(&mut self, v: &Value, fallback_thread: &str) {
+        let at = field(v, "timestamp").to_owned();
+        let typ = field(v, "type");
         let p = &v["payload"];
+        let monitor_thread = {
+            let from_val = field(v, "_monitor_thread");
+            if from_val.is_empty() {
+                fallback_thread
+            } else {
+                from_val
+            }
+        };
         if typ == "session_meta" {
             let session_id = field(p, "id");
-            let key = field(&v, "_monitor_thread");
+            let key = monitor_thread;
             if session_id.is_empty() && key.is_empty() {
                 return;
             }
@@ -745,6 +1053,7 @@ impl Monitor {
                 self.session_aliases.insert(session_id.into(), key.into());
             }
             let a = self.agents.entry(key.to_owned()).or_default();
+            a.provider = "codex".into();
             a.thread_id = if session_id.is_empty() {
                 key
             } else {
@@ -763,7 +1072,7 @@ impl Monitor {
             } else {
                 observe_activity(a, &at);
             }
-            self.record(&at, key, &role, "session", "Session discovered");
+            self.record_with_provider(&at, key, &role, "session", "Session discovered", "codex");
             return;
         }
         let thread = field(p, "thread_id");
@@ -773,11 +1082,7 @@ impl Monitor {
             thread
         };
         // Most rollout entries omit thread_id; the caller supplies a synthetic file context.
-        let id = if id.is_empty() {
-            field(&v, "_monitor_thread")
-        } else {
-            id
-        };
+        let id = if id.is_empty() { monitor_thread } else { id };
         if id.is_empty() {
             return;
         }
@@ -787,14 +1092,17 @@ impl Monitor {
             .cloned()
             .unwrap_or_else(|| id.into());
         // A session meta record is required before an event is assigned to a role. Root
-        // sessions intentionally become Planner; internal subagent roles are filtered
-        // above, so guardian events never occupy the Planner card.
+        // sessions intentionally become Planner / Research Lead; internal subagent roles
+        // are filtered above, so guardian events never occupy the root card.
         let Some(role) = self.agents.get(&id).map(|a| a.role.clone()) else {
             return;
         };
         let Some(a) = self.agents.get_mut(&id) else {
             return;
         };
+        if a.provider.is_empty() {
+            a.provider = "codex".into();
+        }
         observe_activity(a, &at);
         let mut event: Option<(&str, String)> = None;
         let mut delegated: Option<(String, Option<String>, String, String)> = None;
@@ -805,8 +1113,8 @@ impl Monitor {
             "turn_context" => {
                 let m = field(p, "model");
                 // Parent rollouts multiplex child turns but do not identify the owner of
-                // turn_context. Do not overwrite the Planner with a child model.
-                if a.role != "Planner" && !m.is_empty() {
+                // turn_context. Do not overwrite root Planner / Research Lead with a child model.
+                if !matches!(a.role.as_str(), "Planner" | "Research Lead") && !m.is_empty() {
                     a.model = m.into();
                 }
             }
@@ -818,9 +1126,6 @@ impl Monitor {
                 } else {
                     let session = field(p, "session_id");
                     let session = if session.is_empty() { &id } else { session };
-                    // Codex can emit several usage records for one turn. Without a
-                    // response id, timestamp and counters distinguish those records
-                    // while remaining stable when the same JSONL entry is replayed.
                     format!(
                         "stream\u{1f}{session}\u{1f}{}\u{1f}{at}\u{1f}{}\u{1f}{}",
                         field(p, "turn_id"),
@@ -960,7 +1265,7 @@ impl Monitor {
             _ => {}
         }
         if let Some((kind, message)) = event {
-            self.record(&at, &id, &role, kind, &message);
+            self.record_with_provider(&at, &id, &role, kind, &message, "codex");
         }
         if let Some(call_id) = list_agent_call_id {
             self.list_agent_calls.insert(format!("{id}\u{1f}{call_id}"));
@@ -984,41 +1289,354 @@ impl Monitor {
             }
         }
         if let Some((record_key, input, output)) = token_record {
-            if self.seen_token_records.insert(record_key.clone()) {
-                self.observed_input_tokens += input;
-                self.observed_output_tokens += output;
-            }
-            let agent_key = format!("{id}\u{1e}{record_key}");
-            if role != "Planner" && self.agent_token_records.insert(agent_key) {
-                if let Some(agent) = self.agents.get_mut(&id) {
-                    agent.input_tokens += input;
-                    agent.output_tokens += output;
-                    agent.tokens_observed = true;
-                }
-            }
+            self.credit_tokens("codex", &record_key, Some(&id), &role, input, output);
         }
     }
-    fn scan(&mut self) {
-        if !self.source_dir.exists() {
+
+    fn ingest_antigravity_value(&mut self, v: &Value, fallback_conv_id: &str) {
+        let at = ["timestamp", "at", "created_at", "createdAt", "time"]
+            .into_iter()
+            .map(|k| field(v, k))
+            .find(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_owned();
+        let conv_id = [
+            field(v, "conversation_id"),
+            field(v, "conversationId"),
+            field(v, "session_id"),
+            field(v, "thread_id"),
+            field(&v["step_update"], "conversation_id"),
+            field(&v["result"], "conversation_id"),
+            field(&v["init"], "conversation_id"),
+            fallback_conv_id,
+        ]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+        if conv_id.is_empty() {
             return;
         }
-        let mut paths: Vec<_> = WalkDir::new(&self.source_dir)
-            .max_depth(4)
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|e| {
-                e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "jsonl")
-            })
-            .map(|e| e.path().to_path_buf())
-            .collect();
-        paths.sort_by_key(|p| {
-            fs::metadata(p)
-                .and_then(|m| m.modified())
-                .unwrap_or(UNIX_EPOCH)
+        let internal_key = format!("agy::{conv_id}");
+        let workspace = [
+            field(&v["init"], "cwd"),
+            field(v, "cwd"),
+            field(v, "workspace"),
+            field(&v["metadata"], "workspace"),
+        ]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+        let model = [
+            field(&v["init"], "model"),
+            field(v, "model"),
+            field(&v["metadata"], "model"),
+        ]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+
+        let existing_team = self
+            .agents
+            .get(&internal_key)
+            .map(|a| a.team.clone())
+            .filter(|t| !t.is_empty());
+        let team = existing_team.unwrap_or_else(|| {
+            if is_research_workspace(workspace) {
+                "research".into()
+            } else {
+                "software".into()
+            }
         });
-        // Bound the initial import to recent sessions while continuing to follow any
-        // previously observed rollout, even if more than 80 newer files now exist.
-        for path in paths_to_scan(paths, &self.files) {
+        let root_role = if team == "research" {
+            "Research Lead".to_owned()
+        } else {
+            "Planner".to_owned()
+        };
+
+        let is_new = !self.agents.contains_key(&internal_key);
+        let agent = self
+            .agents
+            .entry(internal_key.clone())
+            .or_insert_with(|| AgentState {
+                team: team.clone(),
+                role: root_role.clone(),
+                provider: "antigravity".into(),
+                thread_id: conv_id.into(),
+                status: "idle".into(),
+                started_at: at.clone(),
+                workspace: workspace.into(),
+                ..Default::default()
+            });
+        agent.provider = "antigravity".into();
+        if agent.thread_id.is_empty() {
+            agent.thread_id = conv_id.into();
+        }
+        if !workspace.is_empty() {
+            agent.workspace = workspace.into();
+            if is_research_workspace(workspace) {
+                agent.team = "research".into();
+                agent.role = "Research Lead".into();
+            }
+        }
+        if !model.is_empty() {
+            agent.model = model.into();
+        }
+        if is_new && !at.is_empty() {
+            observe_status(agent, "idle", &at, "session");
+        }
+        observe_activity(agent, &at);
+        let role = agent.role.clone();
+
+        let mut events: Vec<(&str, String)> = Vec::new();
+        let mut delegations: Vec<(String, String, String, String)> = Vec::new();
+        let mut token_record: Option<(String, u64, u64)> = None;
+
+        let ev = field(v, "event");
+        let typ = field(v, "type");
+        let msg_role = field(v, "role");
+
+        if ev == "init" || typ == "init" || typ == "session_start" {
+            if !at.is_empty() && agent.status.is_empty() {
+                observe_status(agent, "idle", &at, "session");
+            }
+            events.push(("session", "Antigravity session discovered".into()));
+        } else if ev == "step_update" || v.get("step_update").is_some() {
+            let step = if v.get("step_update").is_some() {
+                &v["step_update"]
+            } else {
+                v
+            };
+            let step_index = step
+                .get("step_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let step_type = field(step, "step_type");
+            let state = field(step, "state");
+            let tool_info = &step["tool_info"];
+            let tool_name = {
+                let direct = field(step, "tool_name");
+                if !direct.is_empty() {
+                    direct
+                } else {
+                    field(tool_info, "name")
+                }
+            };
+            let params = if tool_info.get("parameters").is_some() {
+                &tool_info["parameters"]
+            } else {
+                &step["parameters"]
+            };
+
+            match state.to_ascii_uppercase().as_str() {
+                "ACTIVE" | "RUNNING" | "WORKING" => {
+                    observe_status(agent, "working", &at, "turn");
+                }
+                "WAITING" => {
+                    observe_status(agent, "waiting", &at, "turn");
+                }
+                "ERROR" | "FAILED" => {
+                    observe_status(agent, "failed", &at, "turn");
+                }
+                _ => {
+                    if !tool_name.is_empty() || step_type == "tool" {
+                        observe_status(agent, "working", &at, "turn");
+                    }
+                }
+            }
+
+            if !tool_name.is_empty() {
+                extract_antigravity_tool_effect(
+                    agent,
+                    tool_name,
+                    params,
+                    &mut events,
+                    &mut delegations,
+                );
+            } else if step_type == "user_input" || step_type == "user" {
+                let text = [
+                    field(step, "text"),
+                    field(step, "content"),
+                    field(&step["message"], "content"),
+                ]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or("");
+                if !text.is_empty() {
+                    agent.task = short(text, 130);
+                    observe_status(agent, "working", &at, "turn");
+                }
+            } else {
+                let text = [
+                    field(step, "text_delta"),
+                    field(step, "text"),
+                    field(step, "message"),
+                ]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or("");
+                if !text.is_empty() {
+                    agent.detail = short(text, 100);
+                }
+            }
+
+            if let Some((input, output)) = extract_usage_pair(&step["usage"]) {
+                token_record = Some((
+                    format!("agy\u{1f}{conv_id}\u{1f}step-{step_index}\u{1f}{at}\u{1f}{input}\u{1f}{output}"),
+                    input,
+                    output,
+                ));
+            }
+        } else if ev == "result" || v.get("result").is_some() {
+            let res = if v.get("result").is_some() {
+                &v["result"]
+            } else {
+                v
+            };
+            let status_raw = field(res, "status");
+            let mapped = match status_raw.to_ascii_uppercase().as_str() {
+                "SUCCESS" | "COMPLETED" | "DONE" | "" => "done",
+                "ERROR" | "FAILED" => "failed",
+                "CANCELED" | "CANCELLED" | "INTERRUPTED" | "WAITING" => "blocked",
+                _ => "done",
+            };
+            observe_status(agent, mapped, &at, "turn");
+            let err = field(res, "error");
+            if !err.is_empty() {
+                agent.detail = short(err, 100);
+                events.push(("error", format!("Antigravity turn failed: {}", short(err, 120))));
+            } else {
+                events.push(("turn", format!("Antigravity turn {mapped}")));
+            }
+            if let Some((input, output)) = extract_usage_pair(&res["usage"]) {
+                token_record = Some((
+                    format!("agy\u{1f}{conv_id}\u{1f}result\u{1f}{at}\u{1f}{input}\u{1f}{output}"),
+                    input,
+                    output,
+                ));
+            }
+        } else if !msg_role.is_empty() {
+            // Trajectory transcript format (`transcript.jsonl` from Antigravity App/IDE/CLI)
+            match msg_role {
+                "user" => {
+                    let text = field(v, "content");
+                    let text = if text.is_empty() {
+                        text_content(&v["content"])
+                    } else {
+                        text.to_owned()
+                    };
+                    if !text.is_empty() {
+                        agent.task = short(&text, 130);
+                        observe_status(agent, "working", &at, "turn");
+                    }
+                }
+                "assistant" | "model" => {
+                    let tool_calls = v
+                        .get("tool_calls")
+                        .or_else(|| v.get("toolCalls"))
+                        .and_then(Value::as_array);
+                    if let Some(calls) = tool_calls {
+                        if !calls.is_empty() {
+                            observe_status(agent, "working", &at, "turn");
+                        }
+                        for call in calls {
+                            let name = [
+                                field(call, "name"),
+                                field(&call["function"], "name"),
+                            ]
+                            .into_iter()
+                            .find(|s| !s.is_empty())
+                            .unwrap_or("");
+                            if name.is_empty() {
+                                continue;
+                            }
+                            let parsed_args: Value = call
+                                .get("arguments")
+                                .or_else(|| call.get("args"))
+                                .or_else(|| call.pointer("/function/arguments"))
+                                .map(|raw| {
+                                    raw.as_str()
+                                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                                        .unwrap_or_else(|| raw.clone())
+                                })
+                                .unwrap_or(Value::Null);
+                            extract_antigravity_tool_effect(
+                                agent,
+                                name,
+                                &parsed_args,
+                                &mut events,
+                                &mut delegations,
+                            );
+                        }
+                    } else {
+                        let finish = [field(v, "finish_reason"), field(v, "stop_reason")]
+                            .into_iter()
+                            .find(|s| !s.is_empty())
+                            .unwrap_or("");
+                        if matches!(finish, "end_turn" | "stop" | "STOP") {
+                            observe_status(agent, "done", &at, "turn");
+                        } else {
+                            observe_status(agent, "working", &at, "turn");
+                        }
+                        let text = field(v, "content");
+                        if !text.is_empty() {
+                            agent.detail = short(text, 100);
+                        }
+                    }
+                    if let Some((input, output)) = extract_usage_pair(&v["usage"]) {
+                        token_record = Some((
+                            format!("agy\u{1f}{conv_id}\u{1f}msg\u{1f}{at}\u{1f}{input}\u{1f}{output}"),
+                            input,
+                            output,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (kind, message) in events {
+            self.record_with_provider(&at, &internal_key, &role, kind, &message, "antigravity");
+        }
+        for (identity, child_role, task, detail) in delegations {
+            self.observe_delegation(&internal_key, &identity, &child_role, &at, &task, &detail);
+        }
+        if let Some((record_key, input, output)) = token_record {
+            self.credit_tokens(
+                "antigravity",
+                &record_key,
+                Some(&internal_key),
+                &role,
+                input,
+                output,
+            );
+        }
+    }
+
+    fn scan(&mut self) -> bool {
+        let mut changed = false;
+        let mut tx_open = false;
+
+        let codex_paths = if self.source_dir.exists() {
+            let mut paths: Vec<_> = WalkDir::new(&self.source_dir)
+                .max_depth(4)
+                .into_iter()
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "jsonl")
+                })
+                .map(|e| e.path().to_path_buf())
+                .collect();
+            paths.sort_by_key(|p| {
+                fs::metadata(p)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH)
+            });
+            paths_to_scan(paths, &self.files)
+        } else {
+            Vec::new()
+        };
+
+        for path in codex_paths {
             if self.ignored.contains(&path) {
                 continue;
             }
@@ -1046,18 +1664,22 @@ impl Monitor {
                 let list_calls_prefix = format!("{context}\u{1f}");
                 self.list_agent_calls
                     .retain(|key| !key.starts_with(&list_calls_prefix));
+                changed = true;
             }
             let pos = *self.files.get(&path).unwrap_or(&0);
+            if pos == len {
+                continue;
+            }
             if f.seek(SeekFrom::Start(pos)).is_err() {
                 continue;
             }
             let mut reader = BufReader::new(f);
             let mut position = pos;
-            let mut line = String::new();
             // Classify from the first record before processing any other events.
             if pos == 0 {
-                let mut first = String::new();
-                if reader.read_line(&mut first).is_ok() {
+                if let Ok(Some((_, first))) =
+                    read_complete_lossy_line(&mut reader, MAX_MONITOR_LINE_BYTES)
+                {
                     if let Ok(meta) = serde_json::from_str::<Value>(&first) {
                         let sub = subagent_role(&meta["payload"]).to_ascii_lowercase();
                         if !is_monitored_subagent(&sub) {
@@ -1068,131 +1690,203 @@ impl Monitor {
                 }
                 let _ = reader.seek(SeekFrom::Start(0));
             }
-            loop {
-                line.clear();
-                let Ok(bytes) = reader.read_line(&mut line) else {
-                    break;
-                };
-                if bytes == 0 {
-                    break;
-                };
-                if !line.ends_with('\n') {
-                    break;
-                }
+            while let Ok(Some((bytes, line))) =
+                read_complete_lossy_line(&mut reader, MAX_MONITOR_LINE_BYTES)
+            {
                 position += bytes as u64;
-                if let Ok(mut v) = serde_json::from_str::<Value>(&line) {
-                    v["_monitor_thread"] = Value::String(context.clone());
-                    self.ingest(&v.to_string());
+                changed = true;
+                if !tx_open {
+                    tx_open = self.db.execute_batch("BEGIN").is_ok();
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    self.ingest_codex_value(&v, &context);
                 }
             }
             self.files.insert(path, position);
         }
-    }
-    fn snapshot(&self) -> Snapshot {
-        let mut agents: Vec<_> = self.agents.values().cloned().collect();
-        agents.sort_by(|a, b| source_time_cmp(&b.updated_at, &a.updated_at));
-        // A card shows the most recently active session of each configured role in each profile.
-        let mut cards = Vec::new();
-        for (team, role) in [
-            ("software", "Planner"),
-            ("software", "Coder"),
-            ("software", "Mobile Dev"),
-            ("software", "Tester"),
-            ("software", "Reviewer"),
-            ("research", "Research Lead"),
-            ("research", "Literature Researcher"),
-            ("research", "Data & Evidence"),
-            ("research", "Methodology Scientist"),
-            ("research", "Experiment Engineer"),
-            ("research", "Paper Writer"),
-            ("research", "Academic Reviewer"),
-        ] {
-            let role_agents: Vec<_> = agents
-                .iter()
-                .filter(|a| a.team == team && a.role == role)
-                .collect();
-            let newest = role_agents.iter().copied().max_by(|a, b| {
-                source_time_cmp(status_evidence_time(a), status_evidence_time(b))
-                    .then_with(|| source_time_cmp(&a.updated_at, &b.updated_at))
-                    .then_with(|| (!a.thread_id.is_empty()).cmp(&(!b.thread_id.is_empty())))
-            });
-            let Some(newest) = newest else {
-                cards.push(AgentState {
-                    team: team.into(),
-                    role: role.into(),
-                    status: "idle".into(),
-                    ..Default::default()
-                });
+
+        // Antigravity transcript.jsonl + optional antigravity-events.jsonl scanning.
+        let mut agy_paths: Vec<PathBuf> = Vec::new();
+        for dir in &self.antigravity_dirs {
+            if !dir.exists() {
                 continue;
-            };
-            // A direct session forms its own freshest observation. A delegated
-            // session shares a cohort with sibling tasks from the same parent.
-            let cohort: Vec<_> = if newest.parent_id.is_empty() {
-                vec![newest]
-            } else {
-                role_agents
-                    .iter()
-                    .copied()
-                    .filter(|a| a.parent_id == newest.parent_id)
-                    .collect()
-            };
-            let active_agents: Vec<_> = cohort
-                .iter()
-                .copied()
-                .filter(|a| a.status == "working")
-                .collect();
-            let selection = if active_agents.is_empty() {
-                &cohort
-            } else {
-                &active_agents
-            };
-            if let Some(a) = selection.iter().copied().max_by(|a, b| {
-                source_time_cmp(status_evidence_time(a), status_evidence_time(b))
-                    .then_with(|| source_time_cmp(&a.updated_at, &b.updated_at))
-                    .then_with(|| (!a.thread_id.is_empty()).cmp(&(!b.thread_id.is_empty())))
-            }) {
-                let mut card = a.clone();
-                let delegated: Vec<_> = cohort.iter().filter(|a| !a.parent_id.is_empty()).collect();
-                if delegated.len() > 1 {
-                    let working = delegated.iter().filter(|a| a.status == "working").count();
-                    let summary = format!("{working} working / {} observed tasks", delegated.len());
-                    card.detail = if card.detail.is_empty() {
-                        summary
-                    } else {
-                        format!("{summary} · {}", card.detail)
-                    };
-                }
-                cards.push(card);
+            }
+            for entry in WalkDir::new(dir)
+                .max_depth(4)
+                .into_iter()
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    e.file_type().is_file()
+                        && e.file_name().to_str() == Some("transcript.jsonl")
+                })
+            {
+                agy_paths.push(entry.path().to_path_buf());
             }
         }
+        agy_paths.sort_by_key(|p| {
+            fs::metadata(p)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH)
+        });
+        let mut agy_scan_list = paths_to_scan(agy_paths, &self.files);
+        if let Some(sink) = self.antigravity_events_file.as_ref() {
+            if sink.is_file() {
+                agy_scan_list.push(sink.clone());
+            }
+        }
+
+        for path in agy_scan_list {
+            let Ok(mut f) = File::open(&path) else {
+                continue;
+            };
+            let conv_id = derive_antigravity_conversation_id(&path);
+            let offset = *self.files.get(&path).unwrap_or(&0);
+            let Ok(len) = f.metadata().map(|m| m.len()) else {
+                continue;
+            };
+            if len < offset {
+                self.files.insert(path.clone(), 0);
+                let internal_key = format!("agy::{conv_id}");
+                self.agents.remove(&internal_key);
+                let token_prefix = format!("{internal_key}\u{1e}");
+                self.agent_token_records
+                    .retain(|key| !key.starts_with(&token_prefix));
+                changed = true;
+            }
+            let pos = *self.files.get(&path).unwrap_or(&0);
+            if pos == len {
+                continue;
+            }
+            if f.seek(SeekFrom::Start(pos)).is_err() {
+                continue;
+            }
+            let mut reader = BufReader::new(f);
+            let mut position = pos;
+            while let Ok(Some((bytes, line))) =
+                read_complete_lossy_line(&mut reader, MAX_MONITOR_LINE_BYTES)
+            {
+                position += bytes as u64;
+                changed = true;
+                if !tx_open {
+                    tx_open = self.db.execute_batch("BEGIN").is_ok();
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    self.ingest_antigravity_value(&v, &conv_id);
+                }
+            }
+            self.files.insert(path, position);
+        }
+
+        if tx_open {
+            let _ = self.db.execute_batch("COMMIT");
+        }
+        changed
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let mut all_agents: Vec<_> = self.agents.values().cloned().collect();
+        all_agents.sort_by(|a, b| source_time_cmp(&b.updated_at, &a.updated_at));
+        let cards = build_role_cards(&all_agents);
+
+        let codex_agents: Vec<_> = all_agents
+            .iter()
+            .filter(|a| a.provider.is_empty() || a.provider == "codex")
+            .cloned()
+            .collect();
+        let agy_agents: Vec<_> = all_agents
+            .iter()
+            .filter(|a| a.provider == "antigravity")
+            .cloned()
+            .collect();
+        let mut agents_by_provider = HashMap::new();
+        agents_by_provider.insert("codex".into(), build_role_cards(&codex_agents));
+        agents_by_provider.insert("antigravity".into(), build_role_cards(&agy_agents));
+
+        let mut tokens_by_provider = HashMap::new();
+        tokens_by_provider.insert(
+            "codex".into(),
+            self.observed_tokens_by_provider
+                .get("codex")
+                .cloned()
+                .unwrap_or_default(),
+        );
+        tokens_by_provider.insert(
+            "antigravity".into(),
+            self.observed_tokens_by_provider
+                .get("antigravity")
+                .cloned()
+                .unwrap_or_default(),
+        );
+
         let total_input = self.observed_input_tokens;
         let total_output = self.observed_output_tokens;
         let research_root = std::env::var_os("AGENT_CONTROL_RESEARCH_WORKSPACE")
             .map(PathBuf::from)
             .or_else(|| {
-                agents
+                all_agents
                     .iter()
                     .find(|a| a.team == "research" && !a.workspace.is_empty())
                     .map(|a| PathBuf::from(&a.workspace))
             });
-        let research = research_root.map(research_metrics).unwrap_or_default();
-        let source_available = self.source_dir.is_dir();
+        let research = research_root
+            .map(|root| self.cached_research_metrics(root))
+            .unwrap_or_default();
+
+        let codex_available = self.source_dir.is_dir();
+        let agy_available = self.antigravity_dirs.iter().any(|d| d.is_dir())
+            || self
+                .antigravity_events_file
+                .as_ref()
+                .is_some_and(|p| p.is_file());
+        let any_available = codex_available || agy_available;
+
+        let providers = vec![
+            ProviderStatus {
+                provider: "codex".into(),
+                label: "Codex".into(),
+                connected: codex_available,
+                source: if codex_available {
+                    "Codex local session events (read only)".into()
+                } else {
+                    format!(
+                        "Codex session directory is unavailable: {}",
+                        runtime::display_clean_path(&self.source_dir)
+                    )
+                },
+            },
+            ProviderStatus {
+                provider: "antigravity".into(),
+                label: "Antigravity".into(),
+                connected: agy_available,
+                source: if agy_available {
+                    "Antigravity local transcripts (read only)".into()
+                } else {
+                    "No Antigravity transcript directory detected under ~/.gemini".into()
+                },
+            },
+        ];
+
+        let source = match (codex_available, agy_available) {
+            (true, true) => "Codex + Antigravity local session events (read only)".into(),
+            (true, false) => "Codex local session events (read only)".into(),
+            (false, true) => "Antigravity local transcripts (read only)".into(),
+            (false, false) => format!(
+                "No Codex ({}) or Antigravity session directories detected",
+                runtime::display_clean_path(&self.source_dir)
+            ),
+        };
+
         Snapshot {
-            connection: if source_available {
+            connection: if any_available {
                 "connected"
             } else {
                 "disconnected"
             }
             .into(),
-            source: if source_available {
-                "Codex local session events (read only)".into()
-            } else {
-                format!(
-                    "Codex session directory is unavailable: {}",
-                    self.source_dir.display()
-                )
-            },
+            source,
+            providers,
             agents: cards,
+            agents_by_provider,
             activity: self
                 .activity
                 .iter()
@@ -1207,45 +1901,360 @@ impl Monitor {
             research,
             total_input,
             total_output,
+            tokens_by_provider,
             updated_at: timestamp(),
         }
     }
+
+    fn cached_research_metrics(&self, root: PathBuf) -> ResearchMetrics {
+        let stamp = research_workspace_mtime_fingerprint(&root);
+        if let Ok(cache) = self.research_cache.lock() {
+            if let Some((cached_root, cached_stamp, metrics)) = cache.as_ref() {
+                if cached_root == &root && *cached_stamp == stamp {
+                    return metrics.clone();
+                }
+            }
+        }
+        let metrics = research_metrics(root.clone());
+        if let Ok(mut cache) = self.research_cache.lock() {
+            *cache = Some((root, stamp, metrics.clone()));
+        }
+        metrics
+    }
+}
+
+fn build_role_cards(agents: &[AgentState]) -> Vec<AgentState> {
+    let mut cards = Vec::new();
+    for (team, role) in [
+        ("software", "Planner"),
+        ("software", "Coder"),
+        ("software", "Mobile Dev"),
+        ("software", "Tester"),
+        ("software", "Reviewer"),
+        ("research", "Research Lead"),
+        ("research", "Literature Researcher"),
+        ("research", "Data & Evidence"),
+        ("research", "Methodology Scientist"),
+        ("research", "Experiment Engineer"),
+        ("research", "Paper Writer"),
+        ("research", "Academic Reviewer"),
+    ] {
+        let role_agents: Vec<_> = agents
+            .iter()
+            .filter(|a| a.team == team && a.role == role)
+            .collect();
+        let newest = role_agents.iter().copied().max_by(|a, b| {
+            source_time_cmp(status_evidence_time(a), status_evidence_time(b))
+                .then_with(|| source_time_cmp(&a.updated_at, &b.updated_at))
+                .then_with(|| (!a.thread_id.is_empty()).cmp(&(!b.thread_id.is_empty())))
+        });
+        let Some(newest) = newest else {
+            cards.push(AgentState {
+                team: team.into(),
+                role: role.into(),
+                status: "idle".into(),
+                ..Default::default()
+            });
+            continue;
+        };
+        let cohort: Vec<_> = if newest.parent_id.is_empty() {
+            vec![newest]
+        } else {
+            role_agents
+                .iter()
+                .copied()
+                .filter(|a| a.parent_id == newest.parent_id)
+                .collect()
+        };
+        let active_agents: Vec<_> = cohort
+            .iter()
+            .copied()
+            .filter(|a| a.status == "working")
+            .collect();
+        let selection = if active_agents.is_empty() {
+            &cohort
+        } else {
+            &active_agents
+        };
+        if let Some(a) = selection.iter().copied().max_by(|a, b| {
+            source_time_cmp(status_evidence_time(a), status_evidence_time(b))
+                .then_with(|| source_time_cmp(&a.updated_at, &b.updated_at))
+                .then_with(|| (!a.thread_id.is_empty()).cmp(&(!b.thread_id.is_empty())))
+        }) {
+            let mut card = a.clone();
+            let delegated: Vec<_> = cohort.iter().filter(|a| !a.parent_id.is_empty()).collect();
+            if delegated.len() > 1 {
+                let working = delegated.iter().filter(|a| a.status == "working").count();
+                let summary = format!("{working} working / {} observed tasks", delegated.len());
+                card.detail = if card.detail.is_empty() {
+                    summary
+                } else {
+                    format!("{summary} · {}", card.detail)
+                };
+            }
+            cards.push(card);
+        }
+    }
+    cards
+}
+
+fn derive_antigravity_conversation_id(path: &Path) -> String {
+    // Expected layout: .../<conversation_id>/.system_generated/logs/transcript.jsonl
+    let mut current = path.parent();
+    while let Some(dir) = current {
+        if dir.file_name().and_then(|n| n.to_str()) == Some(".system_generated") {
+            if let Some(conv) = dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+            {
+                return conv.to_owned();
+            }
+        }
+        current = dir.parent();
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("antigravity-session")
+        .to_owned()
+}
+
+fn extract_usage_pair(usage: &Value) -> Option<(u64, u64)> {
+    let obj = usage.as_object()?;
+    let input = obj
+        .get("input_tokens")
+        .or_else(|| obj.get("prompt_tokens"))
+        .or_else(|| obj.get("inputTokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = obj
+        .get("output_tokens")
+        .or_else(|| obj.get("completion_tokens"))
+        .or_else(|| obj.get("outputTokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if input == 0 && output == 0 {
+        None
+    } else {
+        Some((input, output))
+    }
+}
+
+fn extract_antigravity_tool_effect(
+    agent: &mut AgentState,
+    tool_name: &str,
+    params: &Value,
+    events: &mut Vec<(&'static str, String)>,
+    delegations: &mut Vec<(String, String, String, String)>,
+) {
+    let lower = tool_name.to_ascii_lowercase();
+    if lower == "invoke_subagent" || lower == "spawn_agent" {
+        let mut items: Vec<&Value> = Vec::new();
+        if let Some(arr) = params
+            .get("Subagents")
+            .or_else(|| params.get("subagents"))
+            .and_then(Value::as_array)
+        {
+            items.extend(arr.iter());
+        } else if params.is_object() {
+            items.push(params);
+        }
+        for sub in items {
+            let role = delegated_role(sub).unwrap_or_else(|| {
+                let raw = [field(sub, "Role"), field(sub, "role"), field(sub, "TypeName")]
+                    .into_iter()
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("coder");
+                normalize_role(raw)
+            });
+            let identity = delegated_identity(sub)
+                .unwrap_or_else(|| format!("/root/{}", role.to_ascii_lowercase().replace(' ', "-")));
+            let prompt = [field(sub, "Prompt"), field(sub, "prompt"), field(sub, "message")]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or("");
+            delegations.push((
+                identity,
+                role,
+                prompt.to_owned(),
+                "Dispatched via Antigravity subagent".into(),
+            ));
+        }
+        agent.detail = short(tool_name, 100);
+        events.push(("tool", format!("Tool: {tool_name}")));
+        return;
+    }
+
+    if matches!(
+        lower.as_str(),
+        "run_command" | "bash" | "shell" | "execute_command"
+    ) {
+        let cmd = [
+            field(params, "CommandLine"),
+            field(params, "command"),
+            field(params, "cmd"),
+        ]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+        if !cmd.is_empty() {
+            agent.command = short(cmd, 100);
+            agent.detail = agent.command.clone();
+        } else {
+            agent.detail = short(tool_name, 100);
+        }
+        events.push(("tool", format!("Tool: {tool_name}")));
+        return;
+    }
+
+    if matches!(
+        lower.as_str(),
+        "replace_file_content"
+            | "multi_replace_file_content"
+            | "write_to_file"
+            | "edit_file"
+            | "view_file"
+    ) {
+        let path = [
+            field(params, "TargetFile"),
+            field(params, "AbsolutePath"),
+            field(params, "path"),
+            field(params, "file"),
+        ]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+        if !path.is_empty() {
+            agent.current_file = short(path, 120);
+            agent.detail = agent.current_file.clone();
+        } else {
+            agent.detail = short(tool_name, 100);
+        }
+        events.push(("item", format!("{tool_name} started")));
+        return;
+    }
+
+    agent.detail = short(tool_name, 100);
+    events.push(("tool", format!("Tool: {tool_name}")));
+}
+
+fn research_workspace_mtime_fingerprint(root: &Path) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut mix = |path: &Path| {
+        if let Ok(meta) = fs::metadata(path) {
+            let secs = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            hash ^= secs ^ meta.len();
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&root.join("literature/literature_matrix.csv"));
+    mix(&root.join("data/provenance.md"));
+    mix(&root.join("paper/review_status.md"));
+    let cfg = root.join("experiments/configs");
+    if cfg.exists() {
+        for e in WalkDir::new(cfg)
+            .max_depth(2)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
+        {
+            mix(e.path());
+        }
+    }
+    let sections = root.join("paper/sections");
+    if sections.exists() {
+        for e in WalkDir::new(sections)
+            .max_depth(1)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "tex"))
+        {
+            mix(e.path());
+        }
+    }
+    hash
+}
+
+fn parse_csv_line(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                current.push(c);
+            }
+        } else {
+            match c {
+                '"' if current.is_empty() => in_quotes = true,
+                ',' => {
+                    fields.push(current.trim().to_owned());
+                    current.clear();
+                }
+                _ => current.push(c),
+            }
+        }
+    }
+    fields.push(current.trim().to_owned());
+    fields
 }
 
 fn research_metrics(root: PathBuf) -> ResearchMetrics {
     let mut m = ResearchMetrics {
-        workspace: root.to_string_lossy().into(),
+        workspace: runtime::display_clean_path(&root),
         review_status: "NOT_REVIEWED".into(),
         ..Default::default()
     };
     if let Ok(s) = fs::read_to_string(root.join("literature/literature_matrix.csv")) {
         let mut lines = s.lines();
-        let headers: Vec<_> = lines.next().unwrap_or("").split(',').collect();
+        let headers = parse_csv_line(lines.next().unwrap_or(""));
         let screen = headers
             .iter()
-            .position(|x| *x == "screening_status")
+            .position(|x| x == "screening_status")
             .unwrap_or(12);
         let verify = headers
             .iter()
-            .position(|x| *x == "verification_status")
+            .position(|x| x == "verification_status")
             .unwrap_or(13);
-        for row in lines.map(|x| x.split(',').collect::<Vec<_>>()).filter(|r| {
+        for row in lines.map(parse_csv_line).filter(|r| {
             r.first()
-                .is_some_and(|id| !id.is_empty() && *id != "LIT-000")
+                .is_some_and(|id| !id.is_empty() && id != "LIT-000")
         }) {
             m.papers_found += 1;
-            let status = row.get(screen).copied().unwrap_or("").to_ascii_lowercase();
+            let status = row
+                .get(screen)
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
             if status != "found" && !status.is_empty() {
                 m.papers_screened += 1;
             }
             if status == "included" {
                 m.papers_included += 1;
             }
-            let v = row.get(verify).copied().unwrap_or("").to_ascii_lowercase();
-            if v.contains("verified") && !v.contains("not_verified") {
-                m.citations_verified += 1;
-            } else if v.contains("broken") {
+            let v = row
+                .get(verify)
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if v.contains("broken") {
                 m.citations_broken += 1;
+            } else if v.contains("unverified") || v.contains("not_verified") {
+                m.citations_unverified += 1;
+            } else if v.contains("verified") {
+                m.citations_verified += 1;
             } else {
                 m.citations_unverified += 1;
             }
@@ -1312,31 +2321,47 @@ fn query_activity(
         .query_activity(filter)
 }
 
+fn parse_provider_opt(provider: Option<&str>) -> Result<runtime::ProviderKind, String> {
+    match provider.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(runtime::ProviderKind::Codex),
+        Some(raw) => runtime::ProviderKind::parse(raw)
+            .ok_or_else(|| format!("Unsupported provider: {raw}")),
+    }
+}
+
 #[tauri::command]
 fn get_model_settings(
+    provider: Option<String>,
     state: tauri::State<'_, Mutex<settings::SettingsService>>,
 ) -> Result<settings::ModelSettings, String> {
-    Ok(state.lock().map_err(|e| e.to_string())?.get())
+    let kind = parse_provider_opt(provider.as_deref())?;
+    Ok(state
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get_for_provider(kind))
 }
 
 #[tauri::command]
 fn save_agent_model(
+    provider: Option<String>,
     role_key: String,
     model: String,
     effort: String,
     revision: String,
     state: tauri::State<'_, Mutex<settings::SettingsService>>,
 ) -> Result<settings::SaveModelResult, String> {
+    let kind = parse_provider_opt(provider.as_deref())?;
     state
         .lock()
         .map_err(|e| e.to_string())?
-        .save(&role_key, &model, &effort, &revision)
+        .save_for_provider(kind, &role_key, &model, &effort, &revision)
 }
 
 struct AutopilotRuntime {
-    client: Mutex<Option<app_server::AppServerClient>>,
+    client: Mutex<Option<runtime::ManagedRuntime>>,
     control: Mutex<()>,
     stopping: AtomicBool,
+    shutdown_ran: AtomicBool,
 }
 
 #[tauri::command]
@@ -1351,11 +2376,14 @@ fn save_autopilot_plan(
     mut input: autopilot::AutopilotPlanInput,
     state: tauri::State<'_, Mutex<autopilot::AutopilotController>>,
     settings_state: tauri::State<'_, Mutex<settings::SettingsService>>,
+    handle: tauri::AppHandle,
 ) -> Result<autopilot::AutopilotSnapshot, String> {
-    // Resolve current role defaults while the plan is still a draft. They are
-    // persisted on each task so approval freezes the exact reviewed model and
-    // effort even if global Codex settings change during a run.
-    let current = settings_state.lock().map_err(|e| e.to_string())?.get();
+    // Resolve current role defaults for the plan's selected provider while still a draft.
+    // Persisting them on each task freezes the exact reviewed model and effort.
+    let current = settings_state
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get_for_provider(input.provider);
     for task in &mut input.tasks {
         if task.role == "human" {
             continue;
@@ -1377,7 +2405,9 @@ fn save_autopilot_plan(
             }
         }
     }
-    state.lock().map_err(|e| e.to_string())?.save_plan(input)
+    let snapshot = state.lock().map_err(|e| e.to_string())?.save_plan(input)?;
+    let _ = handle.emit("autopilot-update", snapshot.clone());
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -1385,11 +2415,14 @@ fn approve_autopilot_plan(
     plan_id: String,
     revision: u64,
     state: tauri::State<'_, Mutex<autopilot::AutopilotController>>,
+    handle: tauri::AppHandle,
 ) -> Result<autopilot::AutopilotSnapshot, String> {
-    state
+    let snapshot = state
         .lock()
         .map_err(|e| e.to_string())?
-        .approve_plan(&plan_id, revision)
+        .approve_plan(&plan_id, revision)?;
+    let _ = handle.emit("autopilot-update", snapshot.clone());
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -1397,46 +2430,69 @@ fn start_autopilot(
     plan_id: String,
     revision: u64,
     state: tauri::State<'_, Mutex<autopilot::AutopilotController>>,
+    handle: tauri::AppHandle,
 ) -> Result<autopilot::AutopilotSnapshot, String> {
-    state
+    let snapshot = state
         .lock()
         .map_err(|e| e.to_string())?
-        .start(&plan_id, revision)
+        .start(&plan_id, revision)?;
+    let _ = handle.emit("autopilot-update", snapshot.clone());
+    Ok(snapshot)
 }
 
 #[tauri::command]
 fn pause_autopilot(
     plan_id: String,
     state: tauri::State<'_, Mutex<autopilot::AutopilotController>>,
+    handle: tauri::AppHandle,
 ) -> Result<autopilot::AutopilotSnapshot, String> {
-    state.lock().map_err(|e| e.to_string())?.pause(&plan_id)
+    let snapshot = state.lock().map_err(|e| e.to_string())?.pause(&plan_id)?;
+    let _ = handle.emit("autopilot-update", snapshot.clone());
+    Ok(snapshot)
 }
 
 #[tauri::command]
 fn resume_autopilot(
     plan_id: String,
     state: tauri::State<'_, Mutex<autopilot::AutopilotController>>,
+    handle: tauri::AppHandle,
 ) -> Result<autopilot::AutopilotSnapshot, String> {
-    state.lock().map_err(|e| e.to_string())?.resume(&plan_id)
+    let snapshot = state.lock().map_err(|e| e.to_string())?.resume(&plan_id)?;
+    let _ = handle.emit("autopilot-update", snapshot.clone());
+    Ok(snapshot)
 }
 
 #[tauri::command]
-fn cancel_autopilot(
+async fn cancel_autopilot(
     plan_id: String,
-    state: tauri::State<'_, Mutex<autopilot::AutopilotController>>,
-    runtime: tauri::State<'_, AutopilotRuntime>,
+    handle: tauri::AppHandle,
 ) -> Result<autopilot::AutopilotSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || cancel_autopilot_blocking(&plan_id, &handle))
+        .await
+        .map_err(|e| format!("Cancel task panicked: {e}"))?
+}
+
+fn cancel_autopilot_blocking(
+    plan_id: &str,
+    handle: &tauri::AppHandle,
+) -> Result<autopilot::AutopilotSnapshot, String> {
+    let runtime = handle
+        .try_state::<AutopilotRuntime>()
+        .ok_or("Autopilot runtime unavailable")?;
+    let state = handle
+        .try_state::<Mutex<autopilot::AutopilotController>>()
+        .ok_or("Autopilot controller unavailable")?;
     let _control = runtime.control.lock().map_err(|e| e.to_string())?;
     let active = {
         let mut controller = state.lock().map_err(|e| e.to_string())?;
-        controller.begin_cancel(&plan_id)?
+        controller.begin_cancel(plan_id)?
     };
     let client = runtime.client.lock().map_err(|e| e.to_string())?.clone();
     let mut force_shutdown = false;
     for original in active {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut identity = original.clone();
-        while identity.turn_id.is_empty() && std::time::Instant::now() < deadline {
+        while identity.turn_id.is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
             let current = state
                 .lock()
@@ -1464,7 +2520,7 @@ fn cancel_autopilot(
             continue;
         }
         let mut terminal = false;
-        while std::time::Instant::now() < deadline {
+        while Instant::now() < deadline {
             match client.turn_progress(&identity.turn_id) {
                 Ok(progress) if progress.terminal => {
                     terminal = true;
@@ -1482,24 +2538,37 @@ fn cancel_autopilot(
         }
     }
     if force_shutdown {
-        if let Some(client) = client.as_ref() {
+        let removed = runtime
+            .client
+            .lock()
+            .map_err(|e| e.to_string())?
+            .take()
+            .or(client);
+        if let Some(client) = removed {
+            let provider = client.provider();
             client.shutdown();
-        }
-        *runtime.client.lock().map_err(|e| e.to_string())? = None;
-        if let Ok(mut controller) = state.lock() {
-            controller.set_connection(
-                false,
-                "Codex App Server was stopped because turn cancellation could not be confirmed",
-            );
+            if let Ok(mut controller) = state.lock() {
+                controller.set_provider_status(
+                    provider,
+                    false,
+                    format!(
+                        "{} runtime was stopped because turn cancellation could not be confirmed",
+                        provider.display_name()
+                    ),
+                );
+            }
         }
     }
-    state
+    let snapshot = state
         .lock()
         .map_err(|e| e.to_string())?
-        .finish_cancel(&plan_id)
+        .finish_cancel(plan_id)?;
+    let _ = handle.emit("autopilot-update", snapshot.clone());
+    Ok(snapshot)
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn respond_autopilot_gate(
     plan_id: String,
     task_id: String,
@@ -1508,16 +2577,20 @@ fn respond_autopilot_gate(
     retry: bool,
     state: tauri::State<'_, Mutex<autopilot::AutopilotController>>,
     runtime: tauri::State<'_, AutopilotRuntime>,
+    handle: tauri::AppHandle,
 ) -> Result<autopilot::AutopilotSnapshot, String> {
     let _control = runtime.control.lock().map_err(|e| e.to_string())?;
-    state
+    let snapshot = state
         .lock()
         .map_err(|e| e.to_string())?
-        .respond_gate(&plan_id, &task_id, &response, approve, retry)
+        .respond_gate(&plan_id, &task_id, &response, approve, retry)?;
+    let _ = handle.emit("autopilot-update", snapshot.clone());
+    Ok(snapshot)
 }
 
 #[tauri::command]
-fn respond_autopilot_request(
+#[allow(clippy::too_many_arguments)]
+async fn respond_autopilot_request(
     plan_id: String,
     plan_revision: u64,
     task_id: String,
@@ -1526,23 +2599,56 @@ fn respond_autopilot_request(
     turn_id: String,
     decision: String,
     input: Option<Value>,
-    state: tauri::State<'_, Mutex<autopilot::AutopilotController>>,
-    runtime: tauri::State<'_, AutopilotRuntime>,
     handle: tauri::AppHandle,
 ) -> Result<autopilot::AutopilotSnapshot, String> {
-    let _control = runtime.control.lock().map_err(|e| e.to_string())?;
-    let (identity, request) = {
-        let controller = state.lock().map_err(|e| e.to_string())?;
-        controller.pending_request_exact(
+    tauri::async_runtime::spawn_blocking(move || {
+        respond_autopilot_request_blocking(
             &plan_id,
             plan_revision,
             &task_id,
             &request_id,
             &thread_id,
             &turn_id,
+            &decision,
+            input,
+            &handle,
+        )
+    })
+    .await
+    .map_err(|e| format!("Request response task panicked: {e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn respond_autopilot_request_blocking(
+    plan_id: &str,
+    plan_revision: u64,
+    task_id: &str,
+    request_id: &Value,
+    thread_id: &str,
+    turn_id: &str,
+    decision: &str,
+    input: Option<Value>,
+    handle: &tauri::AppHandle,
+) -> Result<autopilot::AutopilotSnapshot, String> {
+    let runtime = handle
+        .try_state::<AutopilotRuntime>()
+        .ok_or("Autopilot runtime unavailable")?;
+    let state = handle
+        .try_state::<Mutex<autopilot::AutopilotController>>()
+        .ok_or("Autopilot controller unavailable")?;
+    let _control = runtime.control.lock().map_err(|e| e.to_string())?;
+    let (identity, request) = {
+        let controller = state.lock().map_err(|e| e.to_string())?;
+        controller.pending_request_exact(
+            plan_id,
+            plan_revision,
+            task_id,
+            request_id,
+            thread_id,
+            turn_id,
         )?
     };
-    let human_decision = match decision.as_str() {
+    let human_decision = match decision {
         "accept" => app_server::HumanDecision::Accept,
         "decline" => app_server::HumanDecision::Decline,
         "cancel" => app_server::HumanDecision::Cancel,
@@ -1556,29 +2662,36 @@ fn respond_autopilot_request(
         .lock()
         .map_err(|e| e.to_string())?
         .clone()
-        .ok_or("Codex App Server is unavailable")?;
+        .ok_or("Active runtime is unavailable")?;
     client.respond_to_human_request(&request, human_decision)?;
     let resolved = {
         let mut controller = state.lock().map_err(|e| e.to_string())?;
         match controller.pending_request_exact(
-            &plan_id,
+            plan_id,
             plan_revision,
-            &task_id,
-            &request_id,
-            &thread_id,
-            &turn_id,
+            task_id,
+            request_id,
+            thread_id,
+            turn_id,
         ) {
             Ok(_) => controller.resolve_pending_request_bound(&identity, &request.request_id),
             Err(error) => Err(error),
         }
     };
     if let Err(error) = resolved {
+        let provider = client.provider();
+        if let Ok(mut slot) = runtime.client.lock() {
+            *slot = None;
+        }
         client.shutdown();
-        *runtime.client.lock().map_err(|e| e.to_string())? = None;
         if let Ok(mut controller) = state.lock() {
-            controller.set_connection(
+            controller.set_provider_status(
+                provider,
                 false,
-                "Codex App Server was stopped after a human-response identity race",
+                format!(
+                    "{} runtime was stopped after a human-response identity race",
+                    provider.display_name()
+                ),
             );
         }
         return Err(error);
@@ -1591,11 +2704,54 @@ fn respond_autopilot_request(
     Ok(snapshot)
 }
 
+fn wait_for_human_gate_resolution(
+    handle: &tauri::AppHandle,
+    client: &runtime::ManagedRuntime,
+    identity: &autopilot::TaskRunIdentity,
+) -> bool {
+    loop {
+        if handle
+            .try_state::<AutopilotRuntime>()
+            .is_some_and(|runtime| runtime.stopping.load(Ordering::SeqCst))
+        {
+            return false;
+        }
+        if !client.is_alive() {
+            if let Some(state) = handle.try_state::<Mutex<autopilot::AutopilotController>>() {
+                if let Ok(mut controller) = state.lock() {
+                    let msg = format!(
+                        "{} runtime exited while waiting for human input",
+                        client.provider().display_name()
+                    );
+                    let _ = controller.fail_dispatch_bound(identity, &msg);
+                    controller.set_provider_status(client.provider(), false, msg);
+                    let _ = handle.emit("autopilot-update", controller.snapshot());
+                }
+            }
+            return false;
+        }
+        let status = handle
+            .try_state::<Mutex<autopilot::AutopilotController>>()
+            .and_then(|state| {
+                state
+                    .lock()
+                    .ok()
+                    .and_then(|controller| controller.task_status_bound(identity).ok())
+            });
+        match status.as_deref() {
+            Some("needsInput") => std::thread::sleep(Duration::from_millis(100)),
+            Some("running") => return true,
+            _ => return false,
+        }
+    }
+}
+
 fn wait_for_managed_turn(
     handle: tauri::AppHandle,
-    client: app_server::AppServerClient,
+    client: runtime::ManagedRuntime,
     identity: autopilot::TaskRunIdentity,
 ) {
+    let provider = client.provider();
     loop {
         let stopping = handle
             .try_state::<AutopilotRuntime>()
@@ -1610,7 +2766,7 @@ fn wait_for_managed_turn(
                     if let Ok(mut controller) = state.lock() {
                         if controller.is_task_running_bound(&identity) {
                             let _ = controller.fail_dispatch_bound(&identity, &error);
-                            controller.set_connection(false, error);
+                            controller.set_provider_status(provider, false, error);
                             let _ = handle.emit("autopilot-update", controller.snapshot());
                         }
                     }
@@ -1621,13 +2777,15 @@ fn wait_for_managed_turn(
         let events = client.drain_events();
         let mut should_stop = false;
         let mut remaining = Duration::from_secs(1);
+        let mut wait_for_human = false;
         if let Some(state) = handle.try_state::<Mutex<autopilot::AutopilotController>>() {
             if let Ok(mut controller) = state.lock() {
                 if !controller.is_task_running_bound(&identity) {
                     should_stop = true;
                 }
                 if !should_stop {
-                    if !events.is_empty() {
+                    let had_events = !events.is_empty();
+                    if had_events {
                         let _ = controller.record_transport_events_bound(&identity, events);
                     }
                     if controller
@@ -1645,60 +2803,52 @@ fn wait_for_managed_turn(
                         should_stop = true;
                     }
                     remaining = controller.remaining_runtime();
-                    if remaining.is_zero() {
+                    if !should_stop && remaining.is_zero() {
                         let _ = controller.fail_dispatch_bound(
                             &identity,
                             "Runtime limit reached during this turn",
                         );
                         should_stop = true;
                     }
-                    if !progress.human_requests.is_empty() {
+                    if !should_stop && !progress.human_requests.is_empty() {
                         let _ = controller
                             .set_human_requests_bound(&identity, progress.human_requests.clone());
                         let _ = handle.emit("autopilot-update", controller.snapshot());
-                        drop(controller);
-                        loop {
-                            if handle
-                                .try_state::<AutopilotRuntime>()
-                                .is_some_and(|runtime| runtime.stopping.load(Ordering::SeqCst))
-                            {
-                                return;
-                            }
-                            let status = handle
-                                .try_state::<Mutex<autopilot::AutopilotController>>()
-                                .and_then(|state| {
-                                    state.lock().ok().and_then(|controller| {
-                                        controller.task_status_bound(&identity).ok()
-                                    })
-                                });
-                            match status.as_deref() {
-                                Some("needsInput") => {
-                                    std::thread::sleep(Duration::from_millis(100))
-                                }
-                                Some("running") => break,
-                                _ => return,
-                            }
-                        }
-                        continue;
+                        wait_for_human = true;
+                    } else if had_events || should_stop {
+                        let _ = handle.emit("autopilot-update", controller.snapshot());
                     }
-                    let _ = handle.emit("autopilot-update", controller.snapshot());
                 }
             }
+        }
+        if wait_for_human {
+            if !wait_for_human_gate_resolution(&handle, &client, &identity) {
+                return;
+            }
+            continue;
         }
         if should_stop {
             if client
                 .interrupt(&identity.thread_id, &identity.turn_id)
                 .is_err()
             {
-                client.shutdown();
                 if let Some(runtime) = handle.try_state::<AutopilotRuntime>() {
                     if let Ok(mut stored) = runtime.client.lock() {
                         *stored = None;
                     }
                 }
+                client.shutdown();
                 if let Some(state) = handle.try_state::<Mutex<autopilot::AutopilotController>>() {
                     if let Ok(mut controller) = state.lock() {
-                        controller.set_connection(false, "Codex App Server was stopped because the active turn could not be interrupted");
+                        controller.set_provider_status(
+                            provider,
+                            false,
+                            format!(
+                                "{} runtime was stopped because the active turn could not be interrupted",
+                                provider.display_name()
+                            ),
+                        );
+                        let _ = handle.emit("autopilot-update", controller.snapshot());
                     }
                 }
             }
@@ -1714,26 +2864,8 @@ fn wait_for_managed_turn(
                         let _ = handle.emit("autopilot-update", controller.snapshot());
                     }
                 }
-                loop {
-                    if handle
-                        .try_state::<AutopilotRuntime>()
-                        .is_some_and(|runtime| runtime.stopping.load(Ordering::SeqCst))
-                    {
-                        return;
-                    }
-                    let status = handle
-                        .try_state::<Mutex<autopilot::AutopilotController>>()
-                        .and_then(|state| {
-                            state
-                                .lock()
-                                .ok()
-                                .and_then(|controller| controller.task_status_bound(&identity).ok())
-                        });
-                    match status.as_deref() {
-                        Some("needsInput") => std::thread::sleep(Duration::from_millis(100)),
-                        Some("running") => break,
-                        _ => return,
-                    }
+                if !wait_for_human_gate_resolution(&handle, &client, &identity) {
+                    return;
                 }
                 continue;
             }
@@ -1757,13 +2889,13 @@ fn wait_for_managed_turn(
                 }
                 return;
             }
-            Err(error) if error.starts_with("Timed out waiting for Codex turn") => continue,
+            Err(error) if error.starts_with("Timed out waiting for") => continue,
             Err(error) => {
                 if let Some(state) = handle.try_state::<Mutex<autopilot::AutopilotController>>() {
                     if let Ok(mut controller) = state.lock() {
                         if controller.is_task_running_bound(&identity) {
                             let _ = controller.fail_dispatch_bound(&identity, &error);
-                            controller.set_connection(false, error);
+                            controller.set_provider_status(provider, false, error);
                             let _ = handle.emit("autopilot-update", controller.snapshot());
                         }
                     }
@@ -1774,57 +2906,106 @@ fn wait_for_managed_turn(
     }
 }
 
-fn run_autopilot_worker(handle: tauri::AppHandle) {
-    let codex_binary = match app_server::discover_codex_binary() {
-        Ok(path) => path,
-        Err(error) => {
-            if let Some(state) = handle.try_state::<Mutex<autopilot::AutopilotController>>() {
-                if let Ok(mut controller) = state.lock() {
-                    controller.set_connection(false, error);
+fn probe_and_publish_providers(
+    handle: &tauri::AppHandle,
+    last_codex: &mut Option<runtime::ProviderAvailability>,
+    last_agy: &mut Option<runtime::ProviderAvailability>,
+) {
+    let codex_status = app_server::probe_binary_available();
+    let agy_status = antigravity_cli::probe_binary_available();
+    let changed = last_codex.as_ref() != Some(&codex_status)
+        || last_agy.as_ref() != Some(&agy_status);
+    if !changed {
+        return;
+    }
+    *last_codex = Some(codex_status.clone());
+    *last_agy = Some(agy_status.clone());
+    if let Some(state) = handle.try_state::<Mutex<autopilot::AutopilotController>>() {
+        if let Ok(mut controller) = state.lock() {
+            controller.set_provider_status(
+                runtime::ProviderKind::Codex,
+                codex_status.available,
+                codex_status.message,
+            );
+            controller.set_provider_status(
+                runtime::ProviderKind::Antigravity,
+                agy_status.available,
+                agy_status.message,
+            );
+            let _ = handle.emit("autopilot-update", controller.snapshot());
+        }
+    }
+}
+
+fn ensure_runtime_for_provider(
+    handle: &tauri::AppHandle,
+    provider: runtime::ProviderKind,
+) -> Result<runtime::ManagedRuntime, String> {
+    if let Some(rt) = handle.try_state::<AutopilotRuntime>() {
+        if let Ok(slot) = rt.client.lock() {
+            if let Some(existing) = slot.as_ref() {
+                if existing.provider() == provider && existing.is_alive() {
+                    return Ok(existing.clone());
                 }
             }
-            return;
         }
-    };
-    let client = match app_server::AppServerClient::spawn(codex_binary, Duration::from_secs(20)) {
-        Ok(client) => client,
-        Err(error) => {
-            if let Some(state) = handle.try_state::<Mutex<autopilot::AutopilotController>>() {
-                if let Ok(mut controller) = state.lock() {
-                    controller.set_connection(false, error);
-                    let _ = handle.emit("autopilot-update", controller.snapshot());
+        // Replace dead or different-provider client cleanly outside the mutex.
+        let stale = rt.client.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(stale) = stale {
+            stale.shutdown();
+        }
+    }
+
+    let (client, ready_message) = match provider {
+        runtime::ProviderKind::Codex => {
+            let codex_binary = app_server::discover_codex_binary()?;
+            let app_client =
+                app_server::AppServerClient::spawn(codex_binary, Duration::from_secs(20))?;
+            let capability = match app_client.capability_probe() {
+                Ok(cap) => cap,
+                Err(error) => {
+                    app_client.shutdown();
+                    return Err(error);
                 }
-            }
-            return;
+            };
+            (
+                runtime::ManagedRuntime::Codex(app_client),
+                format!(
+                    "Codex App Server ready ({} models)",
+                    capability.models.len()
+                ),
+            )
+        }
+        runtime::ProviderKind::Antigravity => {
+            let agy_client = antigravity_cli::AntigravityCliClient::new()?;
+            (
+                runtime::ManagedRuntime::Antigravity(agy_client),
+                "Antigravity CLI (agy) ready".into(),
+            )
         }
     };
-    let connection = match client.capability_probe() {
-        Ok(capability) => format!(
-            "Codex App Server ready ({} models)",
-            capability.models.len()
-        ),
-        Err(error) => {
-            client.shutdown();
-            if let Some(state) = handle.try_state::<Mutex<autopilot::AutopilotController>>() {
-                if let Ok(mut controller) = state.lock() {
-                    controller.set_connection(false, error);
-                    let _ = handle.emit("autopilot-update", controller.snapshot());
-                }
-            }
-            return;
-        }
-    };
-    if let Some(runtime) = handle.try_state::<AutopilotRuntime>() {
-        if let Ok(mut stored) = runtime.client.lock() {
-            *stored = Some(client.clone());
+
+    if let Some(rt) = handle.try_state::<AutopilotRuntime>() {
+        if let Ok(mut slot) = rt.client.lock() {
+            *slot = Some(client.clone());
         }
     }
     if let Some(state) = handle.try_state::<Mutex<autopilot::AutopilotController>>() {
         if let Ok(mut controller) = state.lock() {
-            controller.set_connection(true, connection);
+            controller.set_provider_status(provider, true, ready_message);
             let _ = handle.emit("autopilot-update", controller.snapshot());
         }
     }
+    Ok(client)
+}
+
+fn run_autopilot_worker(handle: tauri::AppHandle) {
+    let mut last_codex_status: Option<runtime::ProviderAvailability> = None;
+    let mut last_agy_status: Option<runtime::ProviderAvailability> = None;
+    probe_and_publish_providers(&handle, &mut last_codex_status, &mut last_agy_status);
+    let mut last_probe = Instant::now();
+    let mut backoff_secs = 1u64;
+
     loop {
         if handle
             .try_state::<AutopilotRuntime>()
@@ -1848,9 +3029,40 @@ fn run_autopilot_worker(handle: tauri::AppHandle) {
                     }
                 }
             }
+            if last_probe.elapsed() >= Duration::from_secs(10) {
+                probe_and_publish_providers(&handle, &mut last_codex_status, &mut last_agy_status);
+                last_probe = Instant::now();
+            }
             std::thread::sleep(Duration::from_millis(300));
             continue;
         };
+
+        let provider = handle
+            .try_state::<Mutex<autopilot::AutopilotController>>()
+            .and_then(|state| state.lock().ok().map(|c| c.active_provider()))
+            .unwrap_or(runtime::ProviderKind::Codex);
+
+        let client = match ensure_runtime_for_provider(&handle, provider) {
+            Ok(client) => {
+                backoff_secs = 1;
+                client
+            }
+            Err(error) => {
+                if let Some(state) = handle.try_state::<Mutex<autopilot::AutopilotController>>() {
+                    if let Ok(mut controller) = state.lock() {
+                        controller.set_provider_status(provider, false, error);
+                        let _ = handle.emit("autopilot-update", controller.snapshot());
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(backoff_secs));
+                backoff_secs = match backoff_secs {
+                    1 => 2,
+                    _ => 5,
+                };
+                continue;
+            }
+        };
+
         let (workspace, prompt, reserved) = match handle
             .try_state::<Mutex<autopilot::AutopilotController>>()
             .and_then(|state| {
@@ -1867,6 +3079,7 @@ fn run_autopilot_worker(handle: tauri::AppHandle) {
                 continue;
             }
         };
+
         let dispatched = client
             .start_thread(app_server::ThreadStartParams {
                 cwd: workspace,
@@ -1893,21 +3106,44 @@ fn run_autopilot_worker(handle: tauri::AppHandle) {
                 continue;
             }
         };
+
         let attached = handle
             .try_state::<Mutex<autopilot::AutopilotController>>()
             .and_then(|state| {
                 state.lock().ok().and_then(|mut controller| {
-                    controller
-                        .attach_turn_bound(&reserved, &turn.thread_id, &turn.turn_id)
-                        .ok()
+                    match controller.attach_turn_bound(&reserved, &turn.thread_id, &turn.turn_id) {
+                        Ok(identity) => Some(identity),
+                        Err(_) => {
+                            // If a concurrent cancel_autopilot started while dispatch was in-flight,
+                            // publish the turn_id so cancel_autopilot can interrupt immediately.
+                            let _ = controller.attach_turn_for_cancel(
+                                &reserved,
+                                &turn.thread_id,
+                                &turn.turn_id,
+                            );
+                            None
+                        }
+                    }
                 })
             });
         let Some(attached) = attached else {
             if client.interrupt(&turn.thread_id, &turn.turn_id).is_err() {
+                if let Some(rt) = handle.try_state::<AutopilotRuntime>() {
+                    if let Ok(mut slot) = rt.client.lock() {
+                        *slot = None;
+                    }
+                }
                 client.shutdown();
                 if let Some(state) = handle.try_state::<Mutex<autopilot::AutopilotController>>() {
                     if let Ok(mut controller) = state.lock() {
-                        controller.set_connection(false, "Codex App Server was stopped after an untracked dispatch could not be interrupted");
+                        controller.set_provider_status(
+                            provider,
+                            false,
+                            format!(
+                                "{} runtime was stopped after an untracked dispatch could not be interrupted",
+                                provider.display_name()
+                            ),
+                        );
                     }
                 }
             }
@@ -1918,17 +3154,21 @@ fn run_autopilot_worker(handle: tauri::AppHandle) {
                 let _ = handle.emit("autopilot-update", controller.snapshot());
             }
         }
-        wait_for_managed_turn(handle.clone(), client.clone(), attached);
+        wait_for_managed_turn(handle.clone(), client, attached);
     }
-    client.shutdown();
+
+    if let Some(rt) = handle.try_state::<AutopilotRuntime>() {
+        let client = rt.client.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(client) = client {
+            client.shutdown();
+        }
+    }
 }
 
 pub fn run() {
-    let monitor = Monitor::new().expect("Monitor initialization failed");
-    let model_settings =
-        settings::SettingsService::new().expect("Model settings initialization failed");
-    let autopilot =
-        autopilot::AutopilotController::new_default().expect("Autopilot initialization failed");
+    let monitor = Monitor::new_lenient();
+    let model_settings = settings::SettingsService::new_lenient();
+    let autopilot = autopilot::AutopilotController::new_default_lenient();
     tauri::Builder::default()
         .manage(Mutex::new(monitor))
         .manage(Mutex::new(model_settings))
@@ -1937,6 +3177,7 @@ pub fn run() {
             client: Mutex::new(None),
             control: Mutex::new(()),
             stopping: AtomicBool::new(false),
+            shutdown_ran: AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
@@ -1955,14 +3196,22 @@ pub fn run() {
         ])
         .setup(|app| {
             let handle = app.handle().clone();
-            std::thread::spawn(move || loop {
-                if let Some(state) = handle.try_state::<Mutex<Monitor>>() {
-                    if let Ok(mut m) = state.lock() {
-                        m.scan();
-                        let _ = handle.emit("monitor-update", m.snapshot());
+            std::thread::spawn(move || {
+                let mut first = true;
+                let mut last_emit = Instant::now();
+                loop {
+                    if let Some(state) = handle.try_state::<Mutex<Monitor>>() {
+                        if let Ok(mut m) = state.lock() {
+                            let changed = m.scan();
+                            if first || changed || last_emit.elapsed() >= Duration::from_secs(10) {
+                                let _ = handle.emit("monitor-update", m.snapshot());
+                                first = false;
+                                last_emit = Instant::now();
+                            }
+                        }
                     }
+                    std::thread::sleep(Duration::from_secs(2));
                 }
-                std::thread::sleep(Duration::from_secs(2));
             });
             let autopilot_handle = app.handle().clone();
             std::thread::spawn(move || run_autopilot_worker(autopilot_handle));
@@ -1976,11 +3225,13 @@ pub fn run() {
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) {
                 if let Some(runtime) = handle.try_state::<AutopilotRuntime>() {
+                    if runtime.shutdown_ran.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
                     runtime.stopping.store(true, Ordering::SeqCst);
-                    if let Ok(client) = runtime.client.lock() {
-                        if let Some(client) = client.as_ref() {
-                            client.shutdown();
-                        }
+                    let client = runtime.client.lock().ok().and_then(|mut slot| slot.take());
+                    if let Some(client) = client {
+                        client.shutdown();
                     }
                 }
                 if let Some(state) = handle.try_state::<Mutex<autopilot::AutopilotController>>() {
@@ -1999,22 +3250,8 @@ mod tests {
 
     fn activity_monitor() -> Monitor {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, thread_id TEXT NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, event_key TEXT UNIQUE)").unwrap();
-        Monitor {
-            files: HashMap::new(),
-            ignored: HashSet::new(),
-            agents: HashMap::new(),
-            session_aliases: HashMap::new(),
-            list_agent_calls: HashSet::new(),
-            seen_token_records: HashSet::new(),
-            agent_token_records: HashSet::new(),
-            observed_input_tokens: 0,
-            observed_output_tokens: 0,
-            activity: vec![],
-            db,
-            next_id: 0,
-            source_dir: PathBuf::new(),
-        }
+        init_sqlite_schema(&db).unwrap();
+        Monitor::from_connection(PathBuf::new(), Vec::new(), None, db)
     }
 
     #[test]
@@ -2055,6 +3292,7 @@ mod tests {
                 role: None,
                 kind: None,
                 query: None,
+                provider: None,
                 before_id: None,
                 limit: Some(2),
             })
@@ -2076,6 +3314,7 @@ mod tests {
                 role: None,
                 kind: None,
                 query: None,
+                provider: None,
                 before_id: Some(3),
                 limit: Some(2),
             })
@@ -2096,6 +3335,7 @@ mod tests {
                 role: Some("Coder".into()),
                 kind: Some("command".into()),
                 query: Some("100%".into()),
+                provider: None,
                 before_id: None,
                 limit: None,
             })
@@ -2108,6 +3348,7 @@ mod tests {
                 role: Some("Paper Writer".into()),
                 kind: None,
                 query: None,
+                provider: None,
                 before_id: None,
                 limit: None
             })
@@ -2151,6 +3392,7 @@ mod tests {
                 role: Some("Coder".into()),
                 kind: None,
                 query: None,
+                provider: None,
                 before_id: None,
                 limit: None,
             })
@@ -2198,23 +3440,7 @@ mod tests {
     }
     #[test]
     fn mobile_events_reach_software_card_without_changing_research_roster() {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY, at TEXT, thread_id TEXT, role TEXT, kind TEXT, text TEXT, event_key TEXT UNIQUE)").unwrap();
-        let mut m = Monitor {
-            files: HashMap::new(),
-            ignored: HashSet::new(),
-            agents: HashMap::new(),
-            session_aliases: HashMap::new(),
-            list_agent_calls: HashSet::new(),
-            seen_token_records: HashSet::new(),
-            agent_token_records: HashSet::new(),
-            observed_input_tokens: 0,
-            observed_output_tokens: 0,
-            activity: vec![],
-            db,
-            next_id: 0,
-            source_dir: PathBuf::new(),
-        };
+        let mut m = activity_monitor();
         m.ingest(&json!({"type":"session_meta","timestamp":"2026-09-24T00:00:00Z","payload":{"id":"mobile-test","cwd":"C:/mobile","agent_role":"mobile-dev","source":{"subagent":{"thread_spawn":{"agent_role":"mobile-dev"}}}}}).to_string());
         for (typ, payload) in [
             ("turn_context", json!({"model":"gpt-6-sol"})),
@@ -2249,23 +3475,7 @@ mod tests {
     }
     #[test]
     fn pascal_case_item_events_update_mobile_command_and_file() {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY, at TEXT, thread_id TEXT, role TEXT, kind TEXT, text TEXT, event_key TEXT UNIQUE)").unwrap();
-        let mut m = Monitor {
-            files: HashMap::new(),
-            ignored: HashSet::new(),
-            agents: HashMap::new(),
-            session_aliases: HashMap::new(),
-            list_agent_calls: HashSet::new(),
-            seen_token_records: HashSet::new(),
-            agent_token_records: HashSet::new(),
-            observed_input_tokens: 0,
-            observed_output_tokens: 0,
-            activity: vec![],
-            db,
-            next_id: 0,
-            source_dir: PathBuf::new(),
-        };
+        let mut m = activity_monitor();
         m.ingest(&json!({"type":"session_meta","timestamp":"2026-09-24T00:00:00Z","payload":{"id":"mobile-events","cwd":"C:/mobile","agent_role":"mobile-dev"}}).to_string());
         for item in [
             json!({"type":"CommandExecution","command":"flutter test test/navigation_test.dart"}),
@@ -2286,23 +3496,7 @@ mod tests {
 
     #[test]
     fn root_sessions_are_planner_and_guardian_sessions_are_ignored() {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY, at TEXT, thread_id TEXT, role TEXT, kind TEXT, text TEXT, event_key TEXT UNIQUE)").unwrap();
-        let mut m = Monitor {
-            files: HashMap::new(),
-            ignored: HashSet::new(),
-            agents: HashMap::new(),
-            session_aliases: HashMap::new(),
-            list_agent_calls: HashSet::new(),
-            seen_token_records: HashSet::new(),
-            agent_token_records: HashSet::new(),
-            observed_input_tokens: 0,
-            observed_output_tokens: 0,
-            activity: vec![],
-            db,
-            next_id: 0,
-            source_dir: PathBuf::new(),
-        };
+        let mut m = activity_monitor();
         m.ingest(&json!({"type":"session_meta","timestamp":"2026-09-30T00:00:00Z","_monitor_thread":"root-file","payload":{"id":"root-session","cwd":"C:/project","source":"cli"}}).to_string());
         m.ingest(&json!({"type":"turn_context","timestamp":"2026-09-30T00:00:00Z","_monitor_thread":"root-file","payload":{"model":"child-model"}}).to_string());
         m.ingest(&json!({"type":"token_usage_record","timestamp":"2026-09-30T00:00:00Z","_monitor_thread":"root-file","payload":{"usage":{"input_tokens":20,"output_tokens":5}}}).to_string());
@@ -2324,23 +3518,7 @@ mod tests {
 
     #[test]
     fn session_aliases_and_event_keys_keep_token_state_and_history_correct() {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY, at TEXT, thread_id TEXT, role TEXT, kind TEXT, text TEXT, event_key TEXT UNIQUE)").unwrap();
-        let mut m = Monitor {
-            files: HashMap::new(),
-            ignored: HashSet::new(),
-            agents: HashMap::new(),
-            session_aliases: HashMap::new(),
-            list_agent_calls: HashSet::new(),
-            seen_token_records: HashSet::new(),
-            agent_token_records: HashSet::new(),
-            observed_input_tokens: 0,
-            observed_output_tokens: 0,
-            activity: vec![],
-            db,
-            next_id: 0,
-            source_dir: PathBuf::new(),
-        };
+        let mut m = activity_monitor();
         m.ingest(&json!({"type":"session_meta","timestamp":"2026-09-30T00:00:00Z","_monitor_thread":"rollout-file-id","payload":{"id":"actual-session-id","cwd":"C:/project","agent_role":"coder"}}).to_string());
         m.ingest(&json!({"type":"token_usage_record","timestamp":"2026-09-30T00:00:01Z","_monitor_thread":"rollout-file-id","payload":{"thread_id":"actual-session-id","usage":{"input_tokens":12,"output_tokens":7}}}).to_string());
         let coder = m.agents.get("rollout-file-id").unwrap();
@@ -2382,23 +3560,8 @@ mod tests {
         let tokens = json!({"type":"token_usage_record","timestamp":"2026-09-30T00:00:01Z","payload":{"usage":{"input_tokens":10,"output_tokens":4}}});
         let extra = json!({"type":"event_msg","timestamp":"2026-09-30T00:00:02Z","payload":{"type":"task_started"}});
         fs::write(&path, format!("{meta}\n{tokens}\n{extra}\n")).unwrap();
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY, at TEXT, thread_id TEXT, role TEXT, kind TEXT, text TEXT, event_key TEXT UNIQUE)").unwrap();
-        let mut m = Monitor {
-            files: HashMap::new(),
-            ignored: HashSet::new(),
-            agents: HashMap::new(),
-            session_aliases: HashMap::new(),
-            list_agent_calls: HashSet::new(),
-            seen_token_records: HashSet::new(),
-            agent_token_records: HashSet::new(),
-            observed_input_tokens: 0,
-            observed_output_tokens: 0,
-            activity: vec![],
-            db,
-            next_id: 0,
-            source_dir: root.clone(),
-        };
+        let mut m = activity_monitor();
+        m.source_dir = root.clone();
         m.scan();
         m.list_agent_calls
             .insert(format!("{session}\u{1f}stale-list-call"));
@@ -2481,23 +3644,7 @@ mod tests {
 
     #[test]
     fn structured_spawn_agent_call_creates_a_real_delegated_role_state() {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY, at TEXT, thread_id TEXT, role TEXT, kind TEXT, text TEXT, event_key TEXT UNIQUE)").unwrap();
-        let mut m = Monitor {
-            files: HashMap::new(),
-            ignored: HashSet::new(),
-            agents: HashMap::new(),
-            session_aliases: HashMap::new(),
-            list_agent_calls: HashSet::new(),
-            seen_token_records: HashSet::new(),
-            agent_token_records: HashSet::new(),
-            observed_input_tokens: 0,
-            observed_output_tokens: 0,
-            activity: vec![],
-            db,
-            next_id: 0,
-            source_dir: PathBuf::new(),
-        };
+        let mut m = activity_monitor();
         m.ingest(&json!({"type":"session_meta","timestamp":"2026-09-30T00:00:00Z","_monitor_thread":"planner-file","payload":{"id":"planner-session","cwd":"C:/project","source":"cli"}}).to_string());
         m.ingest(&json!({
             "type":"response_item", "timestamp":"2026-09-30T00:00:01Z", "_monitor_thread":"planner-file",
@@ -2648,23 +3795,7 @@ mod tests {
 
     #[test]
     fn newer_delegated_state_replaces_an_old_explicit_role_session() {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY, at TEXT, thread_id TEXT, role TEXT, kind TEXT, text TEXT, event_key TEXT UNIQUE)").unwrap();
-        let mut m = Monitor {
-            files: HashMap::new(),
-            ignored: HashSet::new(),
-            agents: HashMap::new(),
-            session_aliases: HashMap::new(),
-            list_agent_calls: HashSet::new(),
-            seen_token_records: HashSet::new(),
-            agent_token_records: HashSet::new(),
-            observed_input_tokens: 0,
-            observed_output_tokens: 0,
-            activity: vec![],
-            db,
-            next_id: 0,
-            source_dir: PathBuf::new(),
-        };
+        let mut m = activity_monitor();
         m.agents.insert(
             "explicit".into(),
             AgentState {
@@ -2808,23 +3939,7 @@ mod tests {
 
     #[test]
     fn distinct_usage_records_in_one_turn_count_once_each_and_replay_is_ignored() {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY, at TEXT, thread_id TEXT, role TEXT, kind TEXT, text TEXT, event_key TEXT UNIQUE)").unwrap();
-        let mut m = Monitor {
-            files: HashMap::new(),
-            ignored: HashSet::new(),
-            agents: HashMap::new(),
-            session_aliases: HashMap::new(),
-            list_agent_calls: HashSet::new(),
-            seen_token_records: HashSet::new(),
-            agent_token_records: HashSet::new(),
-            observed_input_tokens: 0,
-            observed_output_tokens: 0,
-            activity: vec![],
-            db,
-            next_id: 0,
-            source_dir: PathBuf::new(),
-        };
+        let mut m = activity_monitor();
         m.ingest(&json!({"type":"session_meta","timestamp":"2026-09-30T00:00:00Z","_monitor_thread":"coder-file","payload":{"id":"coder-session","cwd":"C:/project","agent_role":"coder"}}).to_string());
         for (at, input, output) in [
             ("2026-09-30T00:00:01Z", 10, 2),
@@ -2844,5 +3959,267 @@ mod tests {
             .find(|a| a.role == "Coder")
             .unwrap();
         assert_eq!((coder.input_tokens, coder.output_tokens), (25, 5));
+    }
+
+    #[test]
+    fn research_metrics_distinguishes_unverified_from_verified_and_handles_quoted_csv_commas() {
+        let root = std::env::temp_dir().join(format!(
+            "acc-research-metrics-{}-{}",
+            std::process::id(),
+            timestamp()
+        ));
+        fs::create_dir_all(root.join("literature")).unwrap();
+        let csv = "\
+id,author,screening_status,verification_status
+LIT-001,\"Smith, J.\",included,unverified
+LIT-002,\"Doe, A.\",included,verified
+LIT-003,\"Lee, K.\",screened,not_verified
+LIT-004,\"Ray, M.\",excluded,broken_doi
+";
+        fs::write(root.join("literature/literature_matrix.csv"), csv).unwrap();
+        let metrics = research_metrics(root.clone());
+        assert_eq!(metrics.papers_found, 4);
+        assert_eq!(metrics.papers_screened, 4);
+        assert_eq!(metrics.papers_included, 2);
+        assert_eq!(metrics.citations_verified, 1);
+        assert_eq!(metrics.citations_unverified, 2);
+        assert_eq!(metrics.citations_broken, 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_transcript_ingestion_maps_root_subagents_tools_and_keeps_providers_separate() {
+        let root = std::env::temp_dir().join(format!(
+            "acc-agy-monitor-{}-{}",
+            std::process::id(),
+            timestamp()
+        ));
+        let codex_dir = root.join("codex-sessions");
+        let agy_brain = root.join("agy-brain");
+        let agy_log_dir = agy_brain
+            .join("conv-agy-1")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::create_dir_all(&agy_log_dir).unwrap();
+
+        // Newer Codex Planner session (02:00Z)
+        let codex_rollout = codex_dir.join("rollout-22222222-2222-2222-2222-222222222222.jsonl");
+        let codex_lines = [
+            json!({"type":"session_meta","timestamp":"2026-10-08T02:00:00Z","payload":{"id":"codex-root","cwd":"/workspace/app","source":"cli"}}),
+            json!({"type":"event_msg","timestamp":"2026-10-08T02:00:01Z","payload":{"type":"task_started"}}),
+            json!({"type":"token_usage_record","timestamp":"2026-10-08T02:00:02Z","payload":{"response_id":"r-codex-1","usage":{"input_tokens":100,"output_tokens":20}}}),
+        ];
+        fs::write(
+            &codex_rollout,
+            codex_lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        // Older Antigravity transcript (01:00Z) with root Planner + delegated Coder + tool + usage
+        let agy_lines = [
+            json!({"timestamp":"2026-10-08T01:00:00Z","event":"init","conversation_id":"conv-agy-1","init":{"cwd":"/workspace/app","model":"gemini-4-neon-high"}}),
+            json!({"timestamp":"2026-10-08T01:00:01Z","event":"step_update","step_update":{"conversation_id":"conv-agy-1","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"invoke_subagent","tool_info":{"name":"invoke_subagent","parameters":{"Role":"coder","Prompt":"Implement API"}}}}),
+            json!({"timestamp":"2026-10-08T01:00:02Z","event":"step_update","step_update":{"conversation_id":"conv-agy-1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo test"}}}}),
+            json!({"timestamp":"2026-10-08T01:00:03Z","event":"result","result":{"conversation_id":"conv-agy-1","status":"SUCCESS","usage":{"input_tokens":300,"output_tokens":75}}}),
+        ];
+        fs::write(
+            agy_log_dir.join("transcript.jsonl"),
+            agy_lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let mut monitor = Monitor::open_with_sources(
+            codex_dir,
+            vec![agy_brain],
+            None,
+            root.join("history.sqlite3"),
+        )
+        .unwrap();
+        assert!(monitor.scan());
+
+        let snap = monitor.snapshot();
+        // Combined view shows newer Codex Planner
+        let combined_planner = snap.agents.iter().find(|a| a.role == "Planner").unwrap();
+        assert_eq!(combined_planner.provider, "codex");
+
+        // Per-provider view still exposes Antigravity Planner + delegated Coder
+        let agy_agents = snap.agents_by_provider.get("antigravity").unwrap();
+        let agy_planner = agy_agents.iter().find(|a| a.role == "Planner").unwrap();
+        assert_eq!(agy_planner.provider, "antigravity");
+        assert_eq!(agy_planner.status, "done");
+        assert_eq!(agy_planner.command, "cargo test");
+        let agy_coder = agy_agents.iter().find(|a| a.role == "Coder").unwrap();
+        assert_eq!(agy_coder.provider, "antigravity");
+        assert_eq!(agy_coder.status, "waiting");
+
+        // Tokens tracked separately by provider
+        let codex_tokens = snap.tokens_by_provider.get("codex").unwrap();
+        assert_eq!((codex_tokens.input, codex_tokens.output), (100, 20));
+        let agy_tokens = snap.tokens_by_provider.get("antigravity").unwrap();
+        assert_eq!((agy_tokens.input, agy_tokens.output), (300, 75));
+        assert_eq!((snap.total_input, snap.total_output), (400, 95));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn query_activity_normalizes_empty_role_and_filters_by_provider() {
+        let mut monitor = activity_monitor();
+        monitor.record_with_provider(
+            "2026-10-08T01:00:00Z",
+            "t-codex",
+            "Coder",
+            "tool",
+            "codex work",
+            "codex",
+        );
+        monitor.record_with_provider(
+            "2026-10-08T01:00:01Z",
+            "t-agy",
+            "Coder",
+            "tool",
+            "antigravity work",
+            "antigravity",
+        );
+
+        let all = monitor
+            .query_activity(ActivityFilter {
+                team: "software".into(),
+                role: Some("".into()),
+                kind: None,
+                query: None,
+                provider: None,
+                before_id: None,
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(all.events.len(), 2);
+
+        let only_agy = monitor
+            .query_activity(ActivityFilter {
+                team: "software".into(),
+                role: Some("".into()),
+                kind: None,
+                query: None,
+                provider: Some("antigravity".into()),
+                before_id: None,
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(only_agy.events.len(), 1);
+        assert_eq!(only_agy.events[0].provider, "antigravity");
+        assert_eq!(only_agy.events[0].text, "antigravity work");
+    }
+
+    #[test]
+    fn sqlite_migration_from_v1_adds_event_key_provider_wal_and_composite_index() {
+        let root = std::env::temp_dir().join(format!(
+            "acc-sqlite-mig-{}-{}",
+            std::process::id(),
+            timestamp()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("history.sqlite3");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, thread_id TEXT NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL);
+                 INSERT INTO events(at, thread_id, role, kind, text) VALUES ('2026-09-01T00:00:00Z', 'old-1', 'Coder', 'turn', 'legacy row');",
+            )
+            .unwrap();
+        }
+        let monitor = Monitor::open(root.join("sessions"), db_path.clone()).unwrap();
+        let user_version: i64 = monitor
+            .db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert!(user_version >= 3);
+        let journal_mode: String = monitor
+            .db
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        let page = monitor
+            .query_activity(ActivityFilter {
+                team: "software".into(),
+                role: None,
+                kind: None,
+                query: None,
+                provider: Some("codex".into()),
+                before_id: None,
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].provider, "codex");
+        assert_eq!(page.events[0].text, "legacy row");
+        drop(monitor);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rfc3339_order_key_rejects_negative_components_and_feb_31() {
+        assert!(rfc3339_order_key("2026-02-31T00:00:00Z").is_none());
+        assert!(rfc3339_order_key("2026-02-29T00:00:00Z").is_none());
+        assert!(rfc3339_order_key("2024-02-29T00:00:00Z").is_some());
+        assert!(rfc3339_order_key("2026-01-01T-1:00:00Z").is_none());
+        assert!(rfc3339_order_key("2026-01-01T00:-5:00Z").is_none());
+        assert!(rfc3339_order_key("2026-04-31T00:00:00Z").is_none());
+    }
+
+    #[test]
+    fn scan_advances_past_invalid_utf8_line_without_stalling() {
+        let root = std::env::temp_dir().join(format!(
+            "acc-utf8-scan-{}-{}",
+            std::process::id(),
+            timestamp()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let session = "33333333-3333-3333-3333-333333333333";
+        let path = root.join(format!("rollout-{session}.jsonl"));
+        let meta = json!({"type":"session_meta","timestamp":"2026-10-08T00:00:00Z","payload":{"id":"utf8-session","cwd":"/work","agent_role":"coder"}}).to_string();
+        let started = json!({"type":"event_msg","timestamp":"2026-10-08T00:00:02Z","payload":{"type":"task_started"}}).to_string();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(meta.as_bytes());
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&[0xff, 0xfe, b'{', b'b', b'a', b'd', b'\n']);
+        bytes.extend_from_slice(started.as_bytes());
+        bytes.push(b'\n');
+        fs::write(&path, bytes).unwrap();
+
+        let mut monitor = Monitor::open(root.clone(), root.join("history.sqlite3")).unwrap();
+        assert!(monitor.scan());
+        let coder = monitor
+            .snapshot()
+            .agents
+            .into_iter()
+            .find(|a| a.role == "Coder")
+            .unwrap();
+        assert_eq!(coder.status, "working");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn research_lead_root_session_does_not_inherit_child_model_or_tokens() {
+        let mut m = activity_monitor();
+        m.ingest(&json!({"type":"session_meta","timestamp":"2026-10-08T00:00:00Z","_monitor_thread":"res-root","payload":{"id":"res-root-session","cwd":"/work/research-team","source":"cli"}}).to_string());
+        m.ingest(&json!({"type":"turn_context","timestamp":"2026-10-08T00:00:01Z","_monitor_thread":"res-root","payload":{"model":"child-model"}}).to_string());
+        m.ingest(&json!({"type":"token_usage_record","timestamp":"2026-10-08T00:00:02Z","_monitor_thread":"res-root","payload":{"usage":{"input_tokens":40,"output_tokens":10}}}).to_string());
+        let lead = m.agents.get("res-root").unwrap();
+        assert_eq!(lead.role, "Research Lead");
+        assert_eq!((&*lead.model, lead.input_tokens, lead.tokens_observed), ("", 0, false));
+        let snap = m.snapshot();
+        assert_eq!((snap.total_input, snap.total_output), (40, 10));
     }
 }
