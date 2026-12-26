@@ -1,3 +1,4 @@
+mod antigravity_cli;
 mod app_server;
 mod autopilot;
 mod runtime;

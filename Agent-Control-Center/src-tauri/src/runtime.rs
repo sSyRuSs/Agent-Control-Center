@@ -208,42 +208,49 @@ impl StderrTail {
 #[derive(Clone)]
 pub enum ManagedRuntime {
     Codex(AppServerClient),
+    Antigravity(crate::antigravity_cli::AntigravityCliClient),
 }
 
 impl ManagedRuntime {
     pub fn provider(&self) -> ProviderKind {
         match self {
             Self::Codex(_) => ProviderKind::Codex,
+            Self::Antigravity(_) => ProviderKind::Antigravity,
         }
     }
 
     pub fn start_thread(&self, params: ThreadStartParams) -> Result<ThreadStartResult, String> {
         match self {
             Self::Codex(client) => client.start_thread(params),
+            Self::Antigravity(client) => client.start_thread(params),
         }
     }
 
     pub fn start_turn(&self, params: TurnStartParams) -> Result<TurnStartResult, String> {
         match self {
             Self::Codex(client) => client.start_turn(params),
+            Self::Antigravity(client) => client.start_turn(params),
         }
     }
 
     pub fn wait_turn(&self, turn_id: &str, timeout: Duration) -> Result<ManagedTurnResult, String> {
         match self {
             Self::Codex(client) => client.wait_turn(turn_id, timeout),
+            Self::Antigravity(client) => client.wait_turn(turn_id, timeout),
         }
     }
 
     pub fn turn_progress(&self, turn_id: &str) -> Result<TurnProgress, String> {
         match self {
             Self::Codex(client) => client.turn_progress(turn_id),
+            Self::Antigravity(client) => client.turn_progress(turn_id),
         }
     }
 
     pub fn interrupt(&self, thread_id: &str, turn_id: &str) -> Result<(), String> {
         match self {
             Self::Codex(client) => client.interrupt(thread_id, turn_id),
+            Self::Antigravity(client) => client.interrupt(thread_id, turn_id),
         }
     }
 
@@ -254,24 +261,31 @@ impl ManagedRuntime {
     ) -> Result<(), String> {
         match self {
             Self::Codex(client) => client.respond_to_human_request(request, decision),
+            Self::Antigravity(_) => Err(
+                "Antigravity headless mode does not emit interactive protocol approval requests"
+                    .into(),
+            ),
         }
     }
 
     pub fn drain_events(&self) -> Vec<AppServerEvent> {
         match self {
             Self::Codex(client) => client.drain_events(),
+            Self::Antigravity(client) => client.drain_events(),
         }
     }
 
     pub fn is_alive(&self) -> bool {
         match self {
             Self::Codex(client) => client.is_alive(),
+            Self::Antigravity(client) => client.is_alive(),
         }
     }
 
     pub fn shutdown(&self) {
         match self {
             Self::Codex(client) => client.shutdown(),
+            Self::Antigravity(client) => client.shutdown(),
         }
     }
 }
