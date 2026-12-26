@@ -5,11 +5,16 @@
 //! an unattended scheduler from silently granting filesystem, command, network,
 //! or MCP permissions.
 
+use crate::runtime::{
+    display_clean_path, read_bounded_lossy_line, strip_windows_verbatim_prefix,
+    ProviderAvailability, StderrTail, MAX_STDIO_LINE_BYTES,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
-    io::{BufRead, BufReader, Read, Write},
+    ffi::OsStr,
+    io::{BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -23,6 +28,7 @@ use std::{
 
 const MAX_EVENT_BACKLOG: usize = 2_000;
 const MAX_COALESCED_DELTA_CHARS: usize = 640;
+const MAX_COMPLETED_TURNS: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct ThreadStartParams {
@@ -143,6 +149,7 @@ struct SharedState {
     dead: Option<String>,
     events: VecDeque<AppServerEvent>,
     turns: HashMap<String, TurnState>,
+    completed_turn_order: VecDeque<String>,
 }
 
 impl Default for SharedState {
@@ -151,6 +158,7 @@ impl Default for SharedState {
             dead: None,
             events: VecDeque::new(),
             turns: HashMap::new(),
+            completed_turn_order: VecDeque::new(),
         }
     }
 }
@@ -167,6 +175,7 @@ struct Inner {
     shutting_down: AtomicBool,
     timeout: Duration,
     initialize_result: Mutex<Value>,
+    stderr_tail: StderrTail,
 }
 
 /// Cloneable so a scheduler can wait on one clone and interrupt on another.
@@ -176,13 +185,25 @@ pub struct AppServerClient {
 
 impl AppServerClient {
     pub fn spawn(codex_bin: impl AsRef<Path>, timeout: Duration) -> Result<Self, String> {
+        let codex_bin = resolve_codex_binary(codex_bin.as_ref())?;
+        Self::spawn_with_args(&codex_bin, ["app-server", "--listen", "stdio://"], timeout)
+    }
+
+    pub fn spawn_with_args<I, S>(
+        program: &Path,
+        args: I,
+        timeout: Duration,
+    ) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         if timeout.is_zero() {
             return Err("app-server timeout must be greater than zero".into());
         }
-        let codex_bin = resolve_codex_binary(codex_bin.as_ref())?;
-        let mut command = Command::new(&codex_bin);
+        let mut command = Command::new(program);
         command
-            .args(["app-server", "--listen", "stdio://"])
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -200,6 +221,7 @@ impl AppServerClient {
             .take()
             .ok_or("Codex app-server has no stderr")?;
 
+        let stderr_tail = StderrTail::new();
         let inner = Arc::new(Inner {
             writer: Mutex::new(Some(Box::new(stdin))),
             child: Mutex::new(Some(child)),
@@ -212,14 +234,18 @@ impl AppServerClient {
             shutting_down: AtomicBool::new(false),
             timeout,
             initialize_result: Mutex::new(Value::Null),
+            stderr_tail: stderr_tail.clone(),
         });
         spawn_stdout_reader(Arc::clone(&inner), stdout);
-        // Drain stderr so a noisy child cannot deadlock. Its contents are not
-        // retained because diagnostics can contain machine-specific data.
         thread::spawn(move || {
             let mut reader = BufReader::new(stderr);
             let mut sink = [0_u8; 4096];
-            while reader.read(&mut sink).ok().filter(|n| *n > 0).is_some() {}
+            while let Ok(n) = reader.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+                stderr_tail.push_bytes(&sink[..n]);
+            }
         });
 
         let client = Self { inner };
@@ -237,6 +263,17 @@ impl AppServerClient {
         *client.inner.initialize_result.lock().map_err(lock_error)? = initialized;
         client.notify("initialized", json!({}))?;
         Ok(client)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.inner
+            .state
+            .lock()
+            .map(|state| state.dead.is_none())
+            .unwrap_or(false)
     }
 
     /// Performs only initialize + model/list. It never starts a model turn.
@@ -408,6 +445,22 @@ impl AppServerClient {
                 .map_err(lock_error)?;
             state = next;
             if wait.timed_out() {
+                // Re-check terminal/dead/human_requests once after wake before reporting timeout.
+                if let Some(dead) = &state.dead {
+                    return Err(dead.clone());
+                }
+                if let Some(turn) = state.turns.get(turn_id) {
+                    if turn.status.is_some() {
+                        return Ok(turn_result(
+                            turn_id,
+                            turn,
+                            turn.status.as_deref().unwrap_or("failed"),
+                        ));
+                    }
+                    if !turn.human_requests.is_empty() {
+                        return Ok(turn_result(turn_id, turn, "needs_input"));
+                    }
+                }
                 return Err(format!("Timed out waiting for Codex turn {turn_id}"));
             }
         }
@@ -451,20 +504,34 @@ impl AppServerClient {
         decision: HumanDecision,
     ) -> Result<(), String> {
         let result = human_response_payload(request, decision)?;
-        // Keep notification processing excluded across validation and write so
-        // a terminal/resolved event cannot make this response stale in-between.
-        let mut state = self.inner.state.lock().map_err(lock_error)?;
-        if let Some(error) = &state.dead {
-            return Err(error.clone());
-        }
-        take_pending_human_request(&mut state, request)?;
-        if let Err(error) =
-            self.write_message_unchecked(&json!({"id": request.request_id, "result": result}))
+        // Claim the pending request atomically under `state`, then release `state`
+        // BEFORE blocking on stdin write to eliminate cross-process pipe+mutex deadlock.
         {
-            attach_human_request(&mut state, request.clone());
+            let mut state = self.inner.state.lock().map_err(lock_error)?;
+            if let Some(error) = &state.dead {
+                return Err(error.clone());
+            }
+            take_pending_human_request(&mut state, request)?;
+        }
+        if let Err(error) = self.write_message_unchecked(&json!({
+            "jsonrpc": "2.0",
+            "id": request.request_id,
+            "result": result
+        })) {
+            if let Ok(mut state) = self.inner.state.lock() {
+                let still_active = request
+                    .turn_id
+                    .as_deref()
+                    .and_then(|id| state.turns.get(id))
+                    .map(|turn| turn.status.is_none())
+                    .unwrap_or(true);
+                if state.dead.is_none() && still_active {
+                    attach_human_request(&mut state, request.clone());
+                }
+            }
+            self.inner.changed.notify_all();
             return Err(error);
         }
-        drop(state);
         self.inner.changed.notify_all();
         Ok(())
     }
@@ -480,24 +547,17 @@ impl AppServerClient {
         if self.inner.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
-        mark_dead(&self.inner, "Codex app-server was shut down".into());
+        // Close writer and terminate child BEFORE locking `state` so any blocked
+        // stdout reader exits instead of deadlocking shutdown.
         if let Ok(mut writer) = self.inner.writer.lock() {
             writer.take();
         }
-        if let Ok(mut child_slot) = self.inner.child.lock() {
-            if let Some(child) = child_slot.as_mut() {
-                let exited = child.try_wait().ok().flatten().is_some();
-                if !exited {
-                    let _ = child.kill();
-                }
-                let _ = child.wait();
-            }
-            child_slot.take();
-        }
+        reap_child(&self.inner, true);
+        mark_dead(&self.inner, "Codex app-server was shut down".into());
     }
 
     fn notify(&self, method: &str, params: Value) -> Result<(), String> {
-        self.write_message(&json!({"method": method, "params": params}))
+        self.write_message(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
     }
 
     fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
@@ -508,9 +568,12 @@ impl AppServerClient {
             .lock()
             .map_err(lock_error)?
             .insert(id, sender);
-        if let Err(error) =
-            self.write_message(&json!({"method": method, "id": id, "params": params}))
-        {
+        if let Err(error) = self.write_message(&json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "id": id,
+            "params": params
+        })) {
             let _ = self
                 .inner
                 .pending
@@ -547,6 +610,57 @@ impl AppServerClient {
     }
 }
 
+fn reap_child(inner: &Arc<Inner>, force_kill: bool) {
+    if let Ok(mut child_slot) = inner.child.lock() {
+        if let Some(child) = child_slot.as_mut() {
+            let exited = child.try_wait().ok().flatten().is_some();
+            if !exited && force_kill {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+        child_slot.take();
+    }
+}
+
+/// Lightweight readiness probe for Codex CLI without spawning a persistent app-server.
+pub fn probe_binary_available() -> ProviderAvailability {
+    match discover_codex_binary() {
+        Ok(bin) => {
+            let mut command = Command::new(&bin);
+            command
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            hide_windows_console(&mut command);
+            match command.output() {
+                Ok(output) if output.status.success() => {
+                    let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                    let label = if version.is_empty() {
+                        format!("Codex CLI ready ({})", display_clean_path(&bin))
+                    } else {
+                        format!("Codex CLI ready ({version})")
+                    };
+                    ProviderAvailability::ready(label)
+                }
+                Ok(output) => {
+                    let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                    ProviderAvailability::unavailable(if detail.is_empty() {
+                        format!("Codex CLI returned exit status {}", output.status)
+                    } else {
+                        format!("Codex CLI check failed: {detail}")
+                    })
+                }
+                Err(error) => ProviderAvailability::unavailable(format!(
+                    "Codex CLI is not available on PATH: {error}"
+                )),
+            }
+        }
+        Err(error) => ProviderAvailability::unavailable(error),
+    }
+}
+
 /// Locates the native Codex binary without invoking a command shell. This also
 /// handles the common Windows npm installation where PATH exposes codex.cmd but
 /// the actual executable lives below node_modules.
@@ -562,6 +676,17 @@ fn resolve_codex_binary(requested: &Path) -> Result<PathBuf, String> {
     {
         let file_name = requested.file_name().and_then(|value| value.to_str());
         if requested.components().count() == 1 && matches!(file_name, Some("codex" | "codex.exe")) {
+            let packages: [(&str, &str); 2] = if cfg!(target_arch = "aarch64") {
+                [
+                    ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
+                    ("codex-win32-x64", "x86_64-pc-windows-msvc"),
+                ]
+            } else {
+                [
+                    ("codex-win32-x64", "x86_64-pc-windows-msvc"),
+                    ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
+                ]
+            };
             for directory in std::env::var_os("PATH")
                 .as_deref()
                 .map(std::env::split_paths)
@@ -573,8 +698,8 @@ fn resolve_codex_binary(requested: &Path) -> Result<PathBuf, String> {
                     return Ok(direct);
                 }
                 if directory.join("codex.cmd").is_file() {
-                    for package in ["codex-win32-x64", "codex-win32-arm64"] {
-                        let native = directory
+                    for (package, target) in packages {
+                        let nested = directory
                             .join("node_modules")
                             .join("@openai")
                             .join("codex")
@@ -582,15 +707,22 @@ fn resolve_codex_binary(requested: &Path) -> Result<PathBuf, String> {
                             .join("@openai")
                             .join(package)
                             .join("vendor")
-                            .join(if package.ends_with("arm64") {
-                                "aarch64-pc-windows-msvc"
-                            } else {
-                                "x86_64-pc-windows-msvc"
-                            })
+                            .join(target)
                             .join("bin")
                             .join("codex.exe");
-                        if native.is_file() {
-                            return Ok(native);
+                        if nested.is_file() {
+                            return Ok(nested);
+                        }
+                        let hoisted = directory
+                            .join("node_modules")
+                            .join("@openai")
+                            .join(package)
+                            .join("vendor")
+                            .join(target)
+                            .join("bin")
+                            .join("codex.exe");
+                        if hoisted.is_file() {
+                            return Ok(hoisted);
                         }
                     }
                 }
@@ -603,8 +735,24 @@ fn resolve_codex_binary(requested: &Path) -> Result<PathBuf, String> {
     }
     #[cfg(not(windows))]
     {
-        // Unix Command resolves a bare executable through PATH without a shell.
-        Ok(requested.to_path_buf())
+        if requested.components().count() == 1 {
+            if let Some(path_var) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    let candidate = dir.join(requested);
+                    if candidate.is_file() && is_native_executable(&candidate) {
+                        return Ok(candidate);
+                    }
+                }
+            }
+            return Err(format!(
+                "Could not locate {} on PATH",
+                requested.display()
+            ));
+        }
+        Err(format!(
+            "Executable is not available: {}",
+            requested.display()
+        ))
     }
 }
 
@@ -616,8 +764,11 @@ fn is_native_executable(path: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_native_executable(_: &Path) -> bool {
-    true
+fn is_native_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|meta| meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
 }
 
 impl Drop for AppServerClient {
@@ -643,7 +794,7 @@ fn checked_cwd(raw: &str) -> Result<String, String> {
         return Err("Autopilot working directory must be an existing absolute directory".into());
     }
     path.canonicalize()
-        .map(|path| path.to_string_lossy().into_owned())
+        .map(|path| strip_windows_verbatim_prefix(&path).to_string_lossy().into_owned())
         .map_err(|e| format!("Could not resolve Autopilot working directory: {e}"))
 }
 
@@ -733,30 +884,58 @@ fn receive_response(
 
 fn spawn_stdout_reader(inner: Arc<Inner>, stdout: impl Read + Send + 'static) {
     thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            match line {
-                Ok(line) if !line.trim().is_empty() => match serde_json::from_str::<Value>(&line) {
-                    Ok(message) => process_message(&inner, message),
-                    Err(error) => push_protocol_warning(
-                        &inner,
-                        format!("Invalid JSON from app-server: {error}"),
-                    ),
-                },
-                Ok(_) => {}
+        let mut reader = BufReader::new(stdout);
+        loop {
+            match read_bounded_lossy_line(&mut reader, MAX_STDIO_LINE_BYTES) {
+                Ok(None) => break,
+                Ok(Some((line, truncated))) => {
+                    if truncated {
+                        push_protocol_warning(
+                            &inner,
+                            format!("Truncated oversized app-server line exceeding {MAX_STDIO_LINE_BYTES} bytes"),
+                        );
+                        continue;
+                    }
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<Value>(&line) {
+                        Ok(message) => process_message(&inner, message),
+                        Err(error) => push_protocol_warning(
+                            &inner,
+                            format!("Invalid JSON from app-server: {error}"),
+                        ),
+                    }
+                }
                 Err(error) => {
+                    reap_child(&inner, false);
+                    let suffix = format_stderr_suffix(&inner);
                     mark_dead(
                         &inner,
-                        format!("Could not read Codex app-server output: {error}"),
+                        format!("Could not read Codex app-server output: {error}{suffix}"),
                     );
                     return;
                 }
             }
         }
+        reap_child(&inner, false);
         if !inner.shutting_down.load(Ordering::SeqCst) {
-            mark_dead(&inner, "Codex app-server stopped unexpectedly".into());
+            let suffix = format_stderr_suffix(&inner);
+            mark_dead(
+                &inner,
+                format!("Codex app-server stopped unexpectedly{suffix}"),
+            );
         }
     });
+}
+
+fn format_stderr_suffix(inner: &Arc<Inner>) -> String {
+    let snippet = inner.stderr_tail.snippet();
+    if snippet.is_empty() {
+        String::new()
+    } else {
+        format!(" (stderr: {snippet})")
+    }
 }
 
 fn process_message(inner: &Arc<Inner>, message: Value) {
@@ -764,7 +943,9 @@ fn process_message(inner: &Arc<Inner>, message: Value) {
         if let Some(id) = message.get("id").and_then(Value::as_u64) {
             if let Ok(mut pending) = inner.pending.lock() {
                 if let Some(sender) = pending.remove(&id) {
-                    let response = if let Some(error) = message.get("error") {
+                    let response = if let Some(error) =
+                        message.get("error").filter(|value| !value.is_null())
+                    {
                         Err(rpc_error(error))
                     } else {
                         Ok(message.get("result").cloned().unwrap_or(Value::Null))
@@ -781,7 +962,10 @@ fn process_message(inner: &Arc<Inner>, message: Value) {
         .unwrap_or("unknown")
         .to_owned();
     let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
-    let request_id = message.get("id").cloned();
+    let request_id = message
+        .get("id")
+        .filter(|value| !value.is_null())
+        .cloned();
     let mut state = match inner.state.lock() {
         Ok(state) => state,
         Err(_) => return,
@@ -812,11 +996,9 @@ fn attach_human_request(state: &mut SharedState, request: HumanRequest) {
         turn.human_requests.push(request);
         return;
     }
-    if let Some((_, turn)) = state
-        .turns
-        .iter_mut()
-        .find(|(_, turn)| request.thread_id.as_deref() == Some(turn.thread_id.as_str()))
-    {
+    if let Some((_, turn)) = state.turns.iter_mut().find(|(_, turn)| {
+        turn.status.is_none() && request.thread_id.as_deref() == Some(turn.thread_id.as_str())
+    }) {
         turn.human_requests.push(request);
         return;
     }
@@ -845,53 +1027,72 @@ fn apply_notification(state: &mut SharedState, method: &str, params: &Value) {
             .map(str::to_owned)
     });
     let Some(turn_id) = turn_id else { return };
-    let turn = state.turns.entry(turn_id).or_default();
-    if turn.thread_id.is_empty() {
-        turn.thread_id = string_field(params, "threadId").unwrap_or_default();
-    }
-    match method {
-        "item/completed" => {
-            let item = params.get("item").unwrap_or(&Value::Null);
-            if item.get("type").and_then(Value::as_str) == Some("agentMessage")
-                && item.get("phase").and_then(Value::as_str) == Some("final_answer")
-            {
-                turn.structured_output = item
-                    .get("text")
+    let mut completed_turn_id = None;
+    {
+        let turn = state.turns.entry(turn_id.clone()).or_default();
+        if turn.thread_id.is_empty() {
+            turn.thread_id = string_field(params, "threadId").unwrap_or_default();
+        }
+        match method {
+            "item/completed" => {
+                let item = params.get("item").unwrap_or(&Value::Null);
+                if item.get("type").and_then(Value::as_str) == Some("agentMessage")
+                    && item.get("phase").and_then(Value::as_str) == Some("final_answer")
+                {
+                    turn.structured_output = item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                        .filter(valid_structured_output);
+                }
+            }
+            "thread/tokenUsage/updated" => {
+                let usage = params.pointer("/tokenUsage/last").unwrap_or(&Value::Null);
+                turn.input_tokens = usage
+                    .get("inputTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(turn.input_tokens);
+                turn.output_tokens = usage
+                    .get("outputTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(turn.output_tokens);
+            }
+            "turn/completed" => {
+                turn.status = params
+                    .pointer("/turn/status")
                     .and_then(Value::as_str)
-                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                    .filter(valid_structured_output);
+                    .map(str::to_owned)
+                    .or_else(|| Some("failed".into()));
+                turn.error = params
+                    .pointer("/turn/error/message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if turn.status.as_deref() == Some("completed") && turn.structured_output.is_none() {
+                    turn.status = Some("failed".into());
+                    turn.error =
+                        Some("Codex completed without a valid structured final answer".into());
+                }
+                // Completion invalidates every outstanding request for the turn.
+                // A late UI response must never be written to a finished turn.
+                turn.human_requests.clear();
+                completed_turn_id = Some(turn_id);
+            }
+            _ => {}
+        }
+    }
+    if let Some(done_id) = completed_turn_id {
+        state.completed_turn_order.push_back(done_id);
+        while state.completed_turn_order.len() > MAX_COMPLETED_TURNS {
+            if let Some(evict) = state.completed_turn_order.pop_front() {
+                if state
+                    .turns
+                    .get(&evict)
+                    .is_some_and(|turn| turn.status.is_some())
+                {
+                    state.turns.remove(&evict);
+                }
             }
         }
-        "thread/tokenUsage/updated" => {
-            let usage = params.pointer("/tokenUsage/last").unwrap_or(&Value::Null);
-            turn.input_tokens = usage
-                .get("inputTokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(turn.input_tokens);
-            turn.output_tokens = usage
-                .get("outputTokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(turn.output_tokens);
-        }
-        "turn/completed" => {
-            turn.status = params
-                .pointer("/turn/status")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| Some("failed".into()));
-            turn.error = params
-                .pointer("/turn/error/message")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            if turn.status.as_deref() == Some("completed") && turn.structured_output.is_none() {
-                turn.status = Some("failed".into());
-                turn.error = Some("Codex completed without a valid structured final answer".into());
-            }
-            // Completion invalidates every outstanding request for the turn.
-            // A late UI response must never be written to a finished turn.
-            turn.human_requests.clear();
-        }
-        _ => {}
     }
 }
 
@@ -1095,6 +1296,7 @@ mod tests {
             shutting_down: AtomicBool::new(false),
             timeout: Duration::from_secs(1),
             initialize_result: Mutex::new(Value::Null),
+            stderr_tail: StderrTail::new(),
         })
     }
 
@@ -1435,5 +1637,127 @@ mod tests {
         }
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].params["delta"], "Xin chào 🌍");
+    }
+
+    #[test]
+    fn jsonrpc_null_error_and_null_id_are_handled_safely() {
+        let inner = test_inner();
+        let (send, receive) = mpsc::sync_channel(1);
+        inner.pending.lock().unwrap().insert(7, send);
+        process_message(
+            &inner,
+            json!({"jsonrpc": "2.0", "id": 7, "result": {"ok": true}, "error": null}),
+        );
+        assert_eq!(receive.recv().unwrap().unwrap(), json!({"ok": true}));
+
+        process_message(
+            &inner,
+            json!({"method": "turn/started", "params": {"threadId": "th", "turn": {"id": "tu"}}}),
+        );
+        process_message(
+            &inner,
+            json!({"id": null, "method": "turn/diff/updated", "params": {"threadId": "th", "turnId": "tu"}}),
+        );
+        let state = inner.state.lock().unwrap();
+        assert!(state.turns["tu"].human_requests.is_empty());
+    }
+
+    #[test]
+    fn attach_human_request_ignores_completed_turns_on_same_thread() {
+        let inner = test_inner();
+        process_message(
+            &inner,
+            json!({"method": "turn/started", "params": {"threadId": "th", "turn": {"id": "done-turn"}}}),
+        );
+        process_message(
+            &inner,
+            json!({"method": "turn/completed", "params": {"threadId": "th", "turn": {"id": "done-turn", "status": "failed"}}}),
+        );
+        process_message(
+            &inner,
+            json!({"method": "turn/started", "params": {"threadId": "th", "turn": {"id": "active-turn"}}}),
+        );
+        process_message(
+            &inner,
+            json!({"id": 99, "method": "item/commandExecution/requestApproval", "params": {"threadId": "th", "command": "cargo test"}}),
+        );
+        let state = inner.state.lock().unwrap();
+        assert!(state.turns["done-turn"].human_requests.is_empty());
+        assert_eq!(state.turns["active-turn"].human_requests.len(), 1);
+    }
+
+    #[test]
+    fn respond_to_human_request_does_not_hold_state_lock_while_writing() {
+        struct StateProbingWriter(Arc<Inner>);
+        impl Write for StateProbingWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                // If respond_to_human_request holds inner.state across write(),
+                // try_lock() will fail with WouldBlock (a pipe+mutex deadlock hazard).
+                assert!(
+                    self.0.state.try_lock().is_ok(),
+                    "inner.state lock must be released before blocking write to child stdin"
+                );
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let inner = test_inner();
+        *inner.writer.lock().unwrap() = Some(Box::new(StateProbingWriter(Arc::clone(&inner))));
+        let client = AppServerClient {
+            inner: Arc::clone(&inner),
+        };
+        process_message(
+            &inner,
+            json!({"method": "turn/started", "params": {"threadId": "th", "turn": {"id": "tu"}}}),
+        );
+        process_message(
+            &inner,
+            json!({"id": 5, "method": "item/commandExecution/requestApproval", "params": {"threadId": "th", "turnId": "tu", "command": "npm test"}}),
+        );
+        let req = inner.state.lock().unwrap().turns["tu"].human_requests[0].clone();
+        client
+            .respond_to_human_request(&req, HumanDecision::Accept)
+            .unwrap();
+    }
+
+    #[test]
+    fn shutdown_and_stdout_eof_reap_mock_subprocess_and_capture_stderr() {
+        let script = r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { platformFamily: 'unix', platformOs: 'linux' } }) + '\n');
+  } else if (msg.method === 'initialized') {
+    process.stderr.write('simulated fatal crash detail\n');
+    setTimeout(() => process.exit(2), 30);
+  }
+});
+"#;
+        let client = AppServerClient::spawn_with_args(
+            Path::new("node"),
+            ["-e", script],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while client.is_alive() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!client.is_alive(), "client should detect subprocess exit");
+        let err = client
+            .wait_turn("missing", Duration::from_millis(50))
+            .unwrap_err();
+        assert!(
+            err.contains("simulated fatal crash detail"),
+            "expected stderr snippet in dead error, got: {err}"
+        );
+        assert!(
+            client.inner.child.lock().unwrap().is_none(),
+            "child handle should be reaped after EOF"
+        );
     }
 }
