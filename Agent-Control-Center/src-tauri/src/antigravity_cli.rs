@@ -380,12 +380,6 @@ impl AntigravityCliClient {
     }
 
     pub fn interrupt(&self, _thread_id: &str, turn_id: &str) -> Result<(), String> {
-        if let Ok(mut children) = self.inner.active_children.lock() {
-            if let Some(mut child) = children.remove(turn_id) {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
         if let Ok(mut state) = self.inner.state.lock() {
             if let Some(turn) = state.turns.get_mut(turn_id) {
                 if turn.status.is_none() {
@@ -395,6 +389,12 @@ impl AntigravityCliClient {
             }
         }
         self.inner.changed.notify_all();
+        if let Ok(mut children) = self.inner.active_children.lock() {
+            if let Some(mut child) = children.remove(turn_id) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
         Ok(())
     }
 
@@ -420,12 +420,6 @@ impl AntigravityCliClient {
         if self.inner.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Ok(mut children) = self.inner.active_children.lock() {
-            for (_, mut child) in children.drain() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
         if let Ok(mut state) = self.inner.state.lock() {
             state.dead = Some("Antigravity CLI runtime was shut down".into());
             for turn in state.turns.values_mut() {
@@ -436,6 +430,12 @@ impl AntigravityCliClient {
             }
         }
         self.inner.changed.notify_all();
+        if let Ok(mut children) = self.inner.active_children.lock() {
+            for (_, mut child) in children.drain() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
     }
 }
 
