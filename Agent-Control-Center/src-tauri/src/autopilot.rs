@@ -1,4 +1,7 @@
-use crate::app_server::{AppServerEvent, HumanRequest};
+use crate::{
+    app_server::{AppServerEvent, HumanRequest},
+    runtime::{ProviderAvailability, ProviderKind},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -6,6 +9,7 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -13,12 +17,32 @@ const MAX_TASKS: usize = 50;
 const MAX_EVENTS: usize = 500;
 const MAX_EVENT_MESSAGE_CHARS: usize = 320;
 const MAX_STREAM_TRACKERS: usize = 128;
+const CURRENT_SCHEMA_VERSION: u32 = 2;
+
+static NEXT_PLAN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn default_schema_version() -> u32 {
+    CURRENT_SCHEMA_VERSION
+}
 
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn default_provider_statuses() -> HashMap<String, ProviderAvailability> {
+    let mut map = HashMap::new();
+    map.insert(
+        ProviderKind::Codex.as_str().into(),
+        ProviderAvailability::unavailable("Codex CLI has not been probed yet"),
+    );
+    map.insert(
+        ProviderKind::Antigravity.as_str().into(),
+        ProviderAvailability::unavailable("Antigravity CLI (agy) has not been probed yet"),
+    );
+    map
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -50,6 +74,8 @@ pub struct PlanTaskInput {
 pub struct AutopilotPlanInput {
     #[serde(default)]
     pub plan_id: Option<String>,
+    #[serde(default)]
+    pub provider: ProviderKind,
     pub title: String,
     pub objective: String,
     pub workspace: String,
@@ -94,6 +120,8 @@ pub struct PlanTask {
 #[serde(rename_all = "camelCase")]
 pub struct AutopilotPlan {
     pub plan_id: String,
+    #[serde(default)]
+    pub provider: ProviderKind,
     pub title: String,
     pub objective: String,
     pub workspace: String,
@@ -109,6 +137,10 @@ pub struct AutopilotPlan {
     pub total_output_tokens: u64,
     #[serde(default)]
     pub run_started_at: Option<u64>,
+    #[serde(default)]
+    pub active_runtime_secs: u64,
+    #[serde(default)]
+    pub active_slice_started_at: Option<u64>,
     #[serde(default)]
     pub pause_requested: bool,
 }
@@ -141,15 +173,30 @@ pub struct AutopilotSnapshot {
     pub execution_available: bool,
     pub connection_message: String,
     #[serde(default)]
+    pub provider_statuses: HashMap<String, ProviderAvailability>,
+    #[serde(default)]
     pub events: Vec<AutopilotEvent>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedAutopilot {
+    #[serde(default = "default_schema_version")]
+    schema_version: u32,
     plan: Option<AutopilotPlan>,
     events: Vec<AutopilotEvent>,
     next_event_id: u64,
+}
+
+impl Default for PersistedAutopilot {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            plan: None,
+            events: Vec::new(),
+            next_event_id: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,17 +207,18 @@ pub enum StructuredOutcome {
 }
 
 /// Durable state machine for user-approved Software Team runs. It deliberately
-/// has no dependency on the monitor: only the app-server worker may call
+/// has no dependency on the monitor: only the runtime worker may call
 /// `complete_turn`, and only after receiving a terminal turn notification.
 pub struct AutopilotController {
     path: PathBuf,
     state: PersistedAutopilot,
     execution_available: bool,
     connection_message: String,
+    provider_statuses: HashMap<String, ProviderAvailability>,
     persistence_blocked: bool,
     /// Ephemeral pointers into the bounded persisted event list. Stream state is
     /// deliberately not serialized; after restart, the next delta starts a new
-    /// concise row instead of retaining raw app-server payloads.
+    /// concise row instead of retaining raw transport payloads.
     stream_events: HashMap<StreamEventKey, u64>,
     stream_previews: HashMap<StreamEventKey, String>,
 }
@@ -205,54 +253,119 @@ enum NormalizedTransportEvent {
 
 impl AutopilotController {
     pub fn new(path: PathBuf) -> Result<Self, String> {
-        let mut state = if path.exists() {
+        let backup = path.with_extension("json.bak");
+        let mut recovered_from_backup = false;
+        let state: PersistedAutopilot = if path.exists() {
             let bytes = fs::read(&path).map_err(|e| format!("Cannot read autopilot state: {e}"))?;
             serde_json::from_slice(&bytes)
                 .map_err(|e| format!("Autopilot state is invalid; it was left untouched: {e}"))?
+        } else if backup.exists() {
+            let bytes = fs::read(&backup)
+                .map_err(|e| format!("Cannot read autopilot backup state: {e}"))?;
+            recovered_from_backup = true;
+            serde_json::from_slice(&bytes)
+                .map_err(|e| format!("Autopilot backup state is invalid: {e}"))?
         } else {
             PersistedAutopilot::default()
         };
-        let mut changed = false;
+        Self::from_loaded_state(path, state, recovered_from_backup, None)
+    }
+
+    /// Never fails on startup: if `autopilot.json` is corrupt, quarantines it to
+    /// `autopilot.corrupt.<ts>.json` and starts cleanly with a visible warning.
+    pub fn new_lenient(path: PathBuf) -> Self {
+        match Self::new(path.clone()) {
+            Ok(controller) => controller,
+            Err(error) => {
+                let mut notice = error;
+                if path.exists() {
+                    let quarantine = path.with_file_name(format!("autopilot.corrupt.{}.json", now()));
+                    if fs::rename(&path, &quarantine).is_ok() {
+                        notice = format!(
+                            "Recovered from corrupt autopilot state (quarantined to {}): {notice}",
+                            quarantine.display()
+                        );
+                    }
+                }
+                Self::from_loaded_state(path, PersistedAutopilot::default(), false, Some(notice))
+                    .unwrap_or_else(|_| Self {
+                        path: PathBuf::new(),
+                        state: PersistedAutopilot::default(),
+                        execution_available: false,
+                        connection_message: "Autopilot state could not be initialized".into(),
+                        provider_statuses: default_provider_statuses(),
+                        persistence_blocked: true,
+                        stream_events: HashMap::new(),
+                        stream_previews: HashMap::new(),
+                    })
+            }
+        }
+    }
+
+    fn from_loaded_state(
+        path: PathBuf,
+        mut state: PersistedAutopilot,
+        recovered_from_backup: bool,
+        startup_warning: Option<String>,
+    ) -> Result<Self, String> {
+        let mut changed = recovered_from_backup;
+        let mut needs_recovery_event = false;
         if let Some(plan) = state.plan.as_mut() {
-            let has_live_request = plan
-                .tasks
-                .iter()
-                .any(|task| task.status == "running" || !task.human_requests.is_empty());
+            let has_interrupted_or_live = plan.tasks.iter().any(|task| {
+                matches!(task.status.as_str(), "running" | "interrupted")
+                    || !task.human_requests.is_empty()
+            });
             if matches!(plan.status.as_str(), "running" | "paused" | "cancelling")
-                || has_live_request
+                || has_interrupted_or_live
             {
+                pause_active_runtime_slice(plan);
                 plan.status = "interrupted".into();
                 plan.updated_at = now();
                 for task in &mut plan.tasks {
-                    if task.status == "running" || !task.human_requests.is_empty() {
+                    if matches!(task.status.as_str(), "running" | "interrupted")
+                        || !task.human_requests.is_empty()
+                    {
                         task.status = "needsInput".into();
-                        task.summary = "The app restarted while this task was attached to the previous Codex App Server. Its request ids are invalid; choose Retry to start a fresh bounded attempt.".into();
+                        task.summary = "The app restarted while this task was interrupted or attached to a previous runtime. Previous request ids are invalid; choose Retry to start a fresh bounded attempt.".into();
                         task.finished_at = Some(now());
                         task.human_requests.clear();
                     }
                 }
-                state.next_event_id += 1;
-                state.events.push(AutopilotEvent {
-                    id: state.next_event_id,
-                    at: now(),
-                    kind: "recovery".into(),
-                    task_id: None,
-                    message:
-                        "An unfinished run was recovered as interrupted. Review it before retrying."
-                            .into(),
-                });
+                needs_recovery_event = true;
                 changed = true;
             }
         }
+        state.schema_version = CURRENT_SCHEMA_VERSION;
         let mut controller = Self {
             path,
             state,
             execution_available: false,
-            connection_message: "Codex App Server has not been probed yet".into(),
+            connection_message: startup_warning
+                .clone()
+                .unwrap_or_else(|| "Runtime has not been probed yet".into()),
+            provider_statuses: default_provider_statuses(),
             persistence_blocked: false,
             stream_events: HashMap::new(),
             stream_previews: HashMap::new(),
         };
+        if let Some(warning) = startup_warning {
+            controller.event("recovery", None, warning);
+            changed = true;
+        }
+        if recovered_from_backup {
+            controller.event(
+                "recovery",
+                None,
+                "Recovered autopilot state from backup file after an interrupted save".into(),
+            );
+        }
+        if needs_recovery_event {
+            controller.event(
+                "recovery",
+                None,
+                "An unfinished run was recovered as interrupted. Review it before retrying.".into(),
+            );
+        }
         if changed {
             controller.persist()?;
         }
@@ -267,21 +380,77 @@ impl AutopilotController {
         Self::new(dir.join("autopilot.json"))
     }
 
+    pub fn new_default_lenient() -> Self {
+        let dir = dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("AgentControlCenter");
+        let _ = fs::create_dir_all(&dir);
+        Self::new_lenient(dir.join("autopilot.json"))
+    }
+
+    pub fn active_provider(&self) -> ProviderKind {
+        self.state
+            .plan
+            .as_ref()
+            .map(|plan| plan.provider)
+            .unwrap_or(ProviderKind::Codex)
+    }
+
+    fn provider_available(&self, provider: ProviderKind) -> bool {
+        if self.persistence_blocked {
+            return false;
+        }
+        self.provider_statuses
+            .get(provider.as_str())
+            .map(|status| status.available)
+            .unwrap_or(self.execution_available)
+    }
+
+    fn sync_active_connection_fields(&mut self) {
+        if self.persistence_blocked {
+            self.execution_available = false;
+            return;
+        }
+        let active = self.active_provider();
+        if let Some(status) = self.provider_statuses.get(active.as_str()) {
+            self.execution_available = status.available;
+            self.connection_message = status.message.clone();
+        }
+    }
+
     pub fn snapshot(&self) -> AutopilotSnapshot {
         AutopilotSnapshot {
             plan: self.state.plan.clone(),
             execution_available: self.execution_available,
             connection_message: self.connection_message.clone(),
+            provider_statuses: self.provider_statuses.clone(),
             events: self.state.events.clone(),
         }
     }
 
     pub fn set_connection(&mut self, available: bool, message: impl Into<String>) {
+        let active = self.active_provider();
+        let _ = self.set_provider_status(active, available, message);
+    }
+
+    pub fn set_provider_status(
+        &mut self,
+        provider: ProviderKind,
+        available: bool,
+        message: impl Into<String>,
+    ) -> bool {
         if self.persistence_blocked {
-            return;
+            return false;
         }
-        self.execution_available = available && !self.persistence_blocked;
-        self.connection_message = message.into();
+        let next = ProviderAvailability {
+            available,
+            message: message.into(),
+        };
+        let key = provider.as_str().to_owned();
+        let changed = self.provider_statuses.get(&key) != Some(&next);
+        self.provider_statuses.insert(key, next);
+        self.sync_active_connection_fields();
+        changed
     }
 
     pub fn save_plan(&mut self, input: AutopilotPlanInput) -> Result<AutopilotSnapshot, String> {
@@ -294,20 +463,54 @@ impl AutopilotController {
                 "running" | "paused" | "needsInput" | "cancelling"
             )
         }) {
-            return Err("Pause or cancel the active run before editing its plan".into());
+            return Err("Cancel the active run before editing its plan".into());
         }
-        let plan_id = input
-            .plan_id
-            .clone()
-            .filter(|id| !id.trim().is_empty())
-            .unwrap_or_else(|| format!("plan-{timestamp}-{}", std::process::id()));
-        if let Some(plan) = previous {
-            if plan.plan_id != plan_id {
-                return Err("The supplied planId does not match the current plan".into());
+        let previous_is_terminal = previous.is_some_and(|plan| {
+            matches!(plan.status.as_str(), "completed" | "cancelled" | "failed")
+        });
+        let supplied_id = input.plan_id.clone().filter(|id| !id.trim().is_empty());
+        let (plan_id, revision, created_at) = match previous {
+            Some(plan) if !previous_is_terminal => {
+                if let Some(id) = supplied_id {
+                    if id != plan.plan_id {
+                        return Err("The supplied planId does not match the current plan".into());
+                    }
+                }
+                (
+                    plan.plan_id.clone(),
+                    plan.revision.saturating_add(1),
+                    plan.created_at,
+                )
             }
-        }
-        let revision = previous.map_or(1, |plan| plan.revision.saturating_add(1));
-        let created_at = previous.map_or(timestamp, |plan| plan.created_at);
+            Some(plan) => match supplied_id {
+                Some(id) if id == plan.plan_id => (
+                    plan.plan_id.clone(),
+                    plan.revision.saturating_add(1),
+                    plan.created_at,
+                ),
+                Some(id) => (id, 1, timestamp),
+                None => (
+                    format!(
+                        "plan-{timestamp}-{}-{}",
+                        std::process::id(),
+                        NEXT_PLAN_SEQ.fetch_add(1, Ordering::Relaxed)
+                    ),
+                    1,
+                    timestamp,
+                ),
+            },
+            None => (
+                supplied_id.unwrap_or_else(|| {
+                    format!(
+                        "plan-{timestamp}-{}-{}",
+                        std::process::id(),
+                        NEXT_PLAN_SEQ.fetch_add(1, Ordering::Relaxed)
+                    )
+                }),
+                1,
+                timestamp,
+            ),
+        };
         let tasks = input
             .tasks
             .into_iter()
@@ -334,8 +537,11 @@ impl AutopilotController {
                 human_requests: Vec::new(),
             })
             .collect();
+        self.stream_events.clear();
+        self.stream_previews.clear();
         self.state.plan = Some(AutopilotPlan {
             plan_id,
+            provider: input.provider,
             title: input.title.trim().into(),
             objective: input.objective.trim().into(),
             workspace: input.workspace,
@@ -349,12 +555,18 @@ impl AutopilotController {
             total_input_tokens: 0,
             total_output_tokens: 0,
             run_started_at: None,
+            active_runtime_secs: 0,
+            active_slice_started_at: None,
             pause_requested: false,
         });
+        self.sync_active_connection_fields();
         self.event(
             "plan",
             None,
-            format!("Saved plan revision {revision}; approval is required"),
+            format!(
+                "Saved {} plan revision {revision}; approval is required",
+                input.provider.display_name()
+            ),
         );
         self.persist()?;
         Ok(self.snapshot())
@@ -372,6 +584,11 @@ impl AutopilotController {
         if plan.status != "draft" && plan.status != "interrupted" {
             return Err("Only a draft or recovered plan can be approved".into());
         }
+        if plan.tasks.iter().any(|task| task.status == "needsInput") {
+            return Err(
+                "Resolve or reject interrupted needs-input tasks before approving this plan".into(),
+            );
+        }
         plan.approved_revision = Some(revision);
         plan.status = "approved".into();
         plan.updated_at = now();
@@ -385,9 +602,11 @@ impl AutopilotController {
     }
 
     pub fn start(&mut self, plan_id: &str, revision: u64) -> Result<AutopilotSnapshot, String> {
-        if !self.execution_available {
+        let provider = self.active_provider();
+        if !self.provider_available(provider) {
             return Err(format!(
-                "Codex execution is unavailable: {}",
+                "{} execution is unavailable: {}",
+                provider.display_name(),
                 self.connection_message
             ));
         }
@@ -398,12 +617,23 @@ impl AutopilotController {
         if plan.status != "approved" {
             return Err("The plan is not ready to start".into());
         }
+        if plan.tasks.iter().any(|task| task.status == "needsInput") {
+            return Err("Resolve all needs-input tasks before starting".into());
+        }
+        let ts = now();
         plan.status = "running".into();
         plan.pause_requested = false;
-        plan.run_started_at = Some(now());
-        plan.updated_at = now();
+        if plan.run_started_at.is_none() {
+            plan.run_started_at = Some(ts);
+        }
+        plan.active_slice_started_at = Some(ts);
+        plan.updated_at = ts;
         mark_ready(plan);
-        self.event("run", None, "Autopilot started".into());
+        self.event(
+            "run",
+            None,
+            format!("Autopilot started ({})", provider.display_name()),
+        );
         self.persist()?;
         Ok(self.snapshot())
     }
@@ -413,6 +643,7 @@ impl AutopilotController {
         if plan.status != "running" {
             return Err("Only a running plan can be paused".into());
         }
+        pause_active_runtime_slice(plan);
         plan.status = "paused".into();
         plan.pause_requested = true;
         plan.updated_at = now();
@@ -426,6 +657,14 @@ impl AutopilotController {
     }
 
     pub fn resume(&mut self, plan_id: &str) -> Result<AutopilotSnapshot, String> {
+        let provider = self.active_provider();
+        if !self.provider_available(provider) {
+            return Err(format!(
+                "{} execution is unavailable: {}",
+                provider.display_name(),
+                self.connection_message
+            ));
+        }
         let plan = self.plan_mut(plan_id)?;
         if plan.status != "paused" && plan.status != "needsInput" {
             return Err("Only a paused or needs-input plan can be resumed".into());
@@ -433,9 +672,11 @@ impl AutopilotController {
         if plan.tasks.iter().any(|task| task.status == "needsInput") {
             return Err("Resolve all needs-input tasks before resuming".into());
         }
+        let ts = now();
         plan.status = "running".into();
         plan.pause_requested = false;
-        plan.updated_at = now();
+        plan.active_slice_started_at = Some(ts);
+        plan.updated_at = ts;
         mark_ready(plan);
         self.event("run", None, "Autopilot resumed".into());
         self.persist()?;
@@ -447,6 +688,7 @@ impl AutopilotController {
         if matches!(plan.status.as_str(), "completed" | "cancelled") {
             return Err("This run is already terminal".into());
         }
+        pause_active_runtime_slice(plan);
         plan.status = "cancelling".into();
         plan.updated_at = now();
         for task in &mut plan.tasks {
@@ -480,6 +722,7 @@ impl AutopilotController {
         if plan.status != "cancelling" {
             return Err("Autopilot is not cancelling".into());
         }
+        pause_active_runtime_slice(plan);
         plan.status = "cancelled".into();
         plan.updated_at = now();
         for task in &mut plan.tasks {
@@ -502,6 +745,9 @@ impl AutopilotController {
         approve: bool,
         retry: bool,
     ) -> Result<AutopilotSnapshot, String> {
+        if self.persistence_blocked {
+            return Err(self.connection_message.clone());
+        }
         let plan = self.plan_mut(plan_id)?;
         if !matches!(plan.status.as_str(), "needsInput" | "interrupted") {
             return Err("This plan is not accepting human gate responses".into());
@@ -516,40 +762,56 @@ impl AutopilotController {
         }
         if !plan.tasks[index].human_requests.is_empty() {
             return Err(
-                "Respond to the pending Codex request explicitly before retrying this task".into(),
+                "Respond to the pending runtime request explicitly before retrying this task"
+                    .into(),
             );
         }
+        let ts = now();
         if retry {
             if plan.tasks[index].attempts >= plan.limits.max_attempts {
                 return Err("The bounded retry limit has been reached".into());
             }
             reset_task_and_descendants(plan, &plan.tasks[index].id.clone(), response.trim());
-            plan.status = if plan.pause_requested {
-                "paused"
+            let remaining_gates = plan.tasks.iter().any(|t| t.status == "needsInput");
+            if remaining_gates {
+                plan.status = "needsInput".into();
+                pause_active_runtime_slice(plan);
+            } else if plan.pause_requested {
+                plan.status = "paused".into();
+                pause_active_runtime_slice(plan);
             } else {
-                "running"
+                plan.status = "running".into();
+                plan.active_slice_started_at = Some(ts);
             }
-            .into();
             mark_ready(plan);
         } else if plan.tasks[index].role == "human" && approve {
             plan.tasks[index].summary = response.trim().into();
             plan.tasks[index].status = "passed".into();
-            plan.tasks[index].finished_at = Some(now());
-            plan.status = if plan.pause_requested {
-                "paused"
+            plan.tasks[index].finished_at = Some(ts);
+            let remaining_gates = plan.tasks.iter().any(|t| t.status == "needsInput");
+            if remaining_gates {
+                plan.status = "needsInput".into();
+                pause_active_runtime_slice(plan);
+            } else if plan.pause_requested {
+                plan.status = "paused".into();
+                pause_active_runtime_slice(plan);
             } else {
-                "running"
+                plan.status = "running".into();
+                plan.active_slice_started_at = Some(ts);
             }
-            .into();
             mark_ready(plan);
             update_terminal_status(plan);
+            if plan.status == "completed" {
+                pause_active_runtime_slice(plan);
+            }
         } else {
             plan.tasks[index].summary = response.trim().into();
             plan.tasks[index].status = "failed".into();
-            plan.tasks[index].finished_at = Some(now());
+            plan.tasks[index].finished_at = Some(ts);
             plan.status = "failed".into();
+            pause_active_runtime_slice(plan);
         }
-        plan.updated_at = now();
+        plan.updated_at = ts;
         self.event(
             "human",
             Some(task_id.into()),
@@ -566,8 +828,8 @@ impl AutopilotController {
         Ok(self.snapshot())
     }
 
-    /// Returns at most one task because V2 shares a working directory and enforces
-    /// serial writes. A worker must call `mark_turn_started` before execution.
+    /// Returns at most one dispatchable task because V2 shares a working directory
+    /// and enforces serial writes.
     pub fn next_ready_task(&self) -> Option<PlanTask> {
         let plan = self.state.plan.as_ref()?;
         if self.persistence_blocked || plan.status != "running" || caps_exceeded(plan) {
@@ -578,7 +840,11 @@ impl AutopilotController {
         }
         plan.tasks
             .iter()
-            .find(|task| task.status == "ready" && task.role != "human")
+            .find(|task| {
+                task.status == "ready"
+                    && task.role != "human"
+                    && task.attempts < plan.limits.max_attempts
+            })
             .cloned()
     }
 
@@ -587,6 +853,7 @@ impl AutopilotController {
             return Ok(false);
         };
         if plan.status == "running" && caps_exceeded(plan) {
+            pause_active_runtime_slice(plan);
             enforce_caps(plan);
             plan.updated_at = now();
             self.event(
@@ -600,6 +867,27 @@ impl AutopilotController {
         if plan.status != "running" || plan.tasks.iter().any(|task| task.status == "running") {
             return Ok(false);
         }
+        if let Some(exhausted_idx) = plan.tasks.iter().position(|task| {
+            task.status == "ready"
+                && task.role != "human"
+                && task.attempts >= plan.limits.max_attempts
+        }) {
+            pause_active_runtime_slice(plan);
+            let id = plan.tasks[exhausted_idx].id.clone();
+            plan.tasks[exhausted_idx].status = "needsInput".into();
+            plan.tasks[exhausted_idx].summary =
+                "Task reached its bounded attempt limit before succeeding; human direction is required."
+                    .into();
+            plan.status = "needsInput".into();
+            plan.updated_at = now();
+            self.event(
+                "limit",
+                Some(id),
+                "Task reached attempt limit; awaiting human direction".into(),
+            );
+            self.persist()?;
+            return Ok(true);
+        }
         let Some(index) = plan
             .tasks
             .iter()
@@ -607,6 +895,7 @@ impl AutopilotController {
         else {
             return Ok(false);
         };
+        pause_active_runtime_slice(plan);
         plan.tasks[index].status = "needsInput".into();
         plan.tasks[index].summary = "Human direction or final review is required".into();
         plan.status = "needsInput".into();
@@ -617,40 +906,15 @@ impl AutopilotController {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub fn mark_turn_started(
         &mut self,
         task_id: &str,
         thread_id: &str,
         turn_id: &str,
     ) -> Result<(), String> {
-        let plan = self.state.plan.as_mut().ok_or("No autopilot plan")?;
-        if plan.status != "running" {
-            return Err("Autopilot is not running".into());
-        }
-        let task = plan
-            .tasks
-            .iter_mut()
-            .find(|task| task.id == task_id)
-            .ok_or("Unknown task")?;
-        if task.status != "ready" {
-            return Err("Task is not ready".into());
-        }
-        if task.attempts >= plan.limits.max_attempts {
-            return Err("Task retry limit reached".into());
-        }
-        task.attempts += 1;
-        task.status = "running".into();
-        task.thread_id = thread_id.into();
-        task.turn_id = turn_id.into();
-        task.started_at = Some(now());
-        task.finished_at = None;
-        plan.updated_at = now();
-        self.event(
-            "dispatch",
-            Some(task_id.into()),
-            "Task started through Codex App Server".into(),
-        );
-        self.persist()
+        self.reserve_task(task_id)?;
+        self.attach_turn(task_id, thread_id, turn_id)
     }
 
     pub fn reserve_task(&mut self, task_id: &str) -> Result<(), String> {
@@ -690,6 +954,7 @@ impl AutopilotController {
         turn_id: &str,
     ) -> Result<(), String> {
         let plan = self.state.plan.as_mut().ok_or("No autopilot plan")?;
+        let provider_name = plan.provider.display_name();
         let task = plan
             .tasks
             .iter_mut()
@@ -704,7 +969,7 @@ impl AutopilotController {
         self.event(
             "dispatch",
             Some(task_id.into()),
-            "Task started through Codex App Server".into(),
+            format!("Task started through {provider_name}"),
         );
         self.persist()
     }
@@ -722,6 +987,40 @@ impl AutopilotController {
             .ok_or("Attached task identity is unavailable".into())
     }
 
+    /// Records the newly created `(thread_id, turn_id)` even while `plan.status == "cancelling"`
+    /// so `cancel_autopilot` can interrupt the in-flight turn immediately instead of timing out 5s.
+    pub fn attach_turn_for_cancel(
+        &mut self,
+        identity: &TaskRunIdentity,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> bool {
+        if self.require_identity(identity).is_err() {
+            return false;
+        }
+        let Some(plan) = self.state.plan.as_mut() else {
+            return false;
+        };
+        if plan.status != "cancelling" {
+            return false;
+        }
+        let Some(task) = plan
+            .tasks
+            .iter_mut()
+            .find(|task| task.id == identity.task_id)
+        else {
+            return false;
+        };
+        if task.status != "running" {
+            return false;
+        }
+        task.thread_id = thread_id.into();
+        task.turn_id = turn_id.into();
+        plan.updated_at = now();
+        let _ = self.persist();
+        true
+    }
+
     pub fn update_turn_usage(
         &mut self,
         task_id: &str,
@@ -734,13 +1033,15 @@ impl AutopilotController {
             .iter_mut()
             .find(|task| task.id == task_id)
             .ok_or("Unknown task")?;
-        let input_delta = input_tokens.saturating_sub(task.active_input_tokens);
-        let output_delta = output_tokens.saturating_sub(task.active_output_tokens);
+        let next_input = input_tokens.max(task.active_input_tokens);
+        let next_output = output_tokens.max(task.active_output_tokens);
+        let input_delta = next_input.saturating_sub(task.active_input_tokens);
+        let output_delta = next_output.saturating_sub(task.active_output_tokens);
         if input_delta == 0 && output_delta == 0 {
             return Ok(caps_exceeded(plan));
         }
-        task.active_input_tokens = input_tokens;
-        task.active_output_tokens = output_tokens;
+        task.active_input_tokens = next_input;
+        task.active_output_tokens = next_output;
         task.input_tokens = task.input_tokens.saturating_add(input_delta);
         task.output_tokens = task.output_tokens.saturating_add(output_delta);
         plan.total_input_tokens = plan.total_input_tokens.saturating_add(input_delta);
@@ -768,6 +1069,7 @@ impl AutopilotController {
         requests: Vec<HumanRequest>,
     ) -> Result<(), String> {
         let plan = self.state.plan.as_mut().ok_or("No autopilot plan")?;
+        let provider_name = plan.provider.display_name();
         let task = plan
             .tasks
             .iter_mut()
@@ -778,13 +1080,15 @@ impl AutopilotController {
         }
         task.human_requests = requests;
         task.status = "needsInput".into();
-        task.summary = "Codex is waiting for an explicit human approval or answer".into();
+        task.summary =
+            format!("{provider_name} is waiting for an explicit human approval or answer");
+        pause_active_runtime_slice(plan);
         plan.status = "needsInput".into();
         plan.updated_at = now();
         self.event(
             "approval",
             Some(task_id.into()),
-            "Codex App Server request is waiting for a human decision".into(),
+            format!("{provider_name} request is waiting for a human decision"),
         );
         self.persist()
     }
@@ -830,8 +1134,8 @@ impl AutopilotController {
             .iter()
             .find(|request| {
                 &request.request_id == request_id
-                    && request.thread_id.as_deref() == Some(thread_id)
-                    && request.turn_id.as_deref() == Some(turn_id)
+                    && request.thread_id.as_deref().is_none_or(|t| t == thread_id)
+                    && request.turn_id.as_deref().is_none_or(|t| t == turn_id)
             })
             .cloned()
             .ok_or("The exact pending request no longer exists")?;
@@ -854,12 +1158,18 @@ impl AutopilotController {
         if task.human_requests.is_empty() {
             task.status = "running".into();
             task.summary.clear();
-            plan.status = if plan.pause_requested {
-                "paused"
+            let has_other_needs_input = plan.tasks.iter().any(|t| t.status == "needsInput");
+            if has_other_needs_input {
+                plan.status = "needsInput".into();
+            } else if plan.pause_requested {
+                pause_active_runtime_slice(plan);
+                plan.status = "paused".into();
             } else {
-                "running"
+                plan.status = "running".into();
+                if plan.active_slice_started_at.is_none() {
+                    plan.active_slice_started_at = Some(now());
+                }
             }
-            .into();
         }
         plan.updated_at = now();
         self.persist()
@@ -880,6 +1190,7 @@ impl AutopilotController {
         task_id: &str,
         events: Vec<AppServerEvent>,
     ) -> Result<(), String> {
+        let mut changed = false;
         for event in events {
             match normalize_transport_event(task_id, event) {
                 NormalizedTransportEvent::Drop => {}
@@ -888,6 +1199,7 @@ impl AutopilotController {
                     message,
                     stream_key,
                 } => {
+                    changed = true;
                     let event_id =
                         self.upsert_transport_event(kind, task_id, stream_key.as_ref(), message);
                     if let Some(key) = stream_key {
@@ -900,6 +1212,7 @@ impl AutopilotController {
                     prefix,
                     delta,
                 } => {
+                    changed = true;
                     self.append_stream_event(kind, task_id, key, prefix, &delta);
                 }
                 NormalizedTransportEvent::FinishTurn {
@@ -907,6 +1220,7 @@ impl AutopilotController {
                     message,
                     turn_id,
                 } => {
+                    changed = true;
                     self.event(kind, Some(task_id.into()), message);
                     self.stream_events
                         .retain(|key, _| key.task_id != task_id || key.turn_id != turn_id);
@@ -914,6 +1228,9 @@ impl AutopilotController {
                         .retain(|key, _| key.task_id != task_id || key.turn_id != turn_id);
                 }
             }
+        }
+        if !changed {
+            return Ok(());
         }
         self.persist()
     }
@@ -944,7 +1261,7 @@ impl AutopilotController {
                 structured_output.ok_or("Completed turn did not return structured output")?,
             )?
         } else {
-            StructuredOutcome::Fail(error.unwrap_or("Codex turn did not complete").into())
+            StructuredOutcome::Fail(error.unwrap_or("Agent turn did not complete").into())
         };
         let plan = self.state.plan.as_mut().ok_or("No autopilot plan")?;
         let index = plan
@@ -955,13 +1272,15 @@ impl AutopilotController {
         if plan.tasks[index].status != "running" {
             return Err("Task is not running".into());
         }
-        let input_delta = input_tokens.saturating_sub(plan.tasks[index].active_input_tokens);
-        let output_delta = output_tokens.saturating_sub(plan.tasks[index].active_output_tokens);
+        let next_input = input_tokens.max(plan.tasks[index].active_input_tokens);
+        let next_output = output_tokens.max(plan.tasks[index].active_output_tokens);
+        let input_delta = next_input.saturating_sub(plan.tasks[index].active_input_tokens);
+        let output_delta = next_output.saturating_sub(plan.tasks[index].active_output_tokens);
         plan.tasks[index].input_tokens = plan.tasks[index].input_tokens.saturating_add(input_delta);
         plan.tasks[index].output_tokens =
             plan.tasks[index].output_tokens.saturating_add(output_delta);
-        plan.tasks[index].active_input_tokens = input_tokens;
-        plan.tasks[index].active_output_tokens = output_tokens;
+        plan.tasks[index].active_input_tokens = next_input;
+        plan.tasks[index].active_output_tokens = next_output;
         plan.total_input_tokens = plan.total_input_tokens.saturating_add(input_delta);
         plan.total_output_tokens = plan.total_output_tokens.saturating_add(output_delta);
         plan.tasks[index].finished_at = Some(now());
@@ -973,20 +1292,24 @@ impl AutopilotController {
                 plan.tasks[index].feedback.clear();
                 mark_ready(plan);
                 update_terminal_status(plan);
+                if plan.status == "completed" {
+                    pause_active_runtime_slice(plan);
+                }
             }
             StructuredOutcome::NeedsInput(summary) => {
                 plan.tasks[index].status = "needsInput".into();
                 plan.tasks[index].summary = summary;
+                pause_active_runtime_slice(plan);
                 plan.status = "needsInput".into();
             }
             StructuredOutcome::Fail(summary) => {
                 if terminal_completed && schedule_bounded_fix_loop(plan, index, &summary) {
-                    plan.status = if plan.pause_requested {
-                        "paused"
+                    if plan.pause_requested {
+                        pause_active_runtime_slice(plan);
+                        plan.status = "paused".into();
                     } else {
-                        "running"
+                        plan.status = "running".into();
                     }
-                    .into();
                     mark_ready(plan);
                 } else {
                     plan.tasks[index].status = "needsInput".into();
@@ -999,6 +1322,7 @@ impl AutopilotController {
                     } else {
                         summary
                     };
+                    pause_active_runtime_slice(plan);
                     plan.status = "needsInput".into();
                 }
             }
@@ -1050,6 +1374,7 @@ impl AutopilotController {
         task.status = "needsInput".into();
         task.summary = message.into();
         task.finished_at = Some(now());
+        pause_active_runtime_slice(plan);
         plan.status = "needsInput".into();
         plan.updated_at = now();
         self.event("error", Some(task_id.into()), message.into());
@@ -1130,9 +1455,7 @@ impl AutopilotController {
             return std::time::Duration::from_secs(1);
         };
         let limit = plan.limits.max_runtime_minutes.saturating_mul(60);
-        let elapsed = plan
-            .run_started_at
-            .map_or(0, |started| now().saturating_sub(started));
+        let elapsed = active_elapsed_secs(plan);
         std::time::Duration::from_secs(limit.saturating_sub(elapsed))
     }
 
@@ -1143,12 +1466,14 @@ impl AutopilotController {
         if !matches!(plan.status.as_str(), "running" | "paused" | "needsInput") {
             return Ok(());
         }
+        pause_active_runtime_slice(plan);
         plan.status = "interrupted".into();
         plan.updated_at = now();
         for task in &mut plan.tasks {
             if matches!(task.status.as_str(), "running" | "ready") {
                 task.status = "interrupted".into();
                 task.finished_at = Some(now());
+                task.human_requests.clear();
                 task.summary =
                     "Application exited before this task reached a verified terminal result".into();
             }
@@ -1312,7 +1637,6 @@ impl AutopilotController {
         let parent = self.path.parent().ok_or("Invalid autopilot state path")?;
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let tmp = self.path.with_extension("json.tmp");
-        let backup = self.path.with_extension("json.bak");
         let bytes = serde_json::to_vec_pretty(&self.state).map_err(|e| e.to_string())?;
         let mut file = OpenOptions::new()
             .create(true)
@@ -1324,22 +1648,32 @@ impl AutopilotController {
             .and_then(|_| file.sync_all())
             .map_err(|e| e.to_string())?;
         drop(file);
-        if self.path.exists() {
-            if backup.exists() {
-                fs::remove_file(&backup).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let backup = self.path.with_extension("json.bak");
+            if self.path.exists() {
+                if backup.exists() {
+                    fs::remove_file(&backup).map_err(|e| e.to_string())?;
+                }
+                fs::copy(&self.path, &backup).map_err(|e| e.to_string())?;
+                fs::remove_file(&self.path).map_err(|e| e.to_string())?;
             }
-            fs::rename(&self.path, &backup).map_err(|e| e.to_string())?;
-        }
-        if let Err(error) = fs::rename(&tmp, &self.path) {
-            if backup.exists() {
-                let _ = fs::rename(&backup, &self.path);
+            if let Err(error) = fs::rename(&tmp, &self.path) {
+                if backup.exists() {
+                    let _ = fs::rename(&backup, &self.path);
+                }
+                return Err(error.to_string());
             }
-            return Err(error.to_string());
+            if backup.exists() {
+                let _ = fs::remove_file(backup);
+            }
+            Ok(())
         }
-        if backup.exists() {
-            fs::remove_file(backup).map_err(|e| e.to_string())?;
-        }
-        Ok(())
     }
 }
 
@@ -1664,19 +1998,42 @@ fn runtime_depends_on(plan: &AutopilotPlan, task_id: &str, ancestor_id: &str) ->
     false
 }
 
+fn pause_active_runtime_slice(plan: &mut AutopilotPlan) {
+    if let Some(started) = plan.active_slice_started_at.take() {
+        plan.active_runtime_secs = plan
+            .active_runtime_secs
+            .saturating_add(now().saturating_sub(started));
+    }
+}
+
+fn active_elapsed_secs(plan: &AutopilotPlan) -> u64 {
+    let slice = plan
+        .active_slice_started_at
+        .map_or(0, |started| now().saturating_sub(started));
+    if plan.active_slice_started_at.is_none()
+        && plan.active_runtime_secs == 0
+        && plan.status == "running"
+    {
+        // Backward compatibility for v0.3.0 plans saved without active_slice_started_at.
+        return plan
+            .run_started_at
+            .map_or(0, |started| now().saturating_sub(started));
+    }
+    plan.active_runtime_secs.saturating_add(slice)
+}
+
 fn caps_exceeded(plan: &AutopilotPlan) -> bool {
     let tokens = plan
         .total_input_tokens
         .saturating_add(plan.total_output_tokens);
-    let runtime = plan.run_started_at.is_some_and(|started| {
-        now().saturating_sub(started) >= plan.limits.max_runtime_minutes.saturating_mul(60)
-    });
+    let runtime = active_elapsed_secs(plan) >= plan.limits.max_runtime_minutes.saturating_mul(60);
     tokens >= plan.limits.max_tokens || runtime
 }
 
 fn enforce_caps(plan: &mut AutopilotPlan) {
     if caps_exceeded(plan) && !matches!(plan.status.as_str(), "completed" | "failed" | "cancelled")
     {
+        pause_active_runtime_slice(plan);
         plan.status = "needsInput".into();
         for task in &mut plan.tasks {
             if matches!(task.status.as_str(), "pending" | "ready") {
@@ -2037,6 +2394,7 @@ mod tests {
     fn valid_input(root: &Path) -> AutopilotPlanInput {
         AutopilotPlanInput {
             plan_id: None,
+            provider: ProviderKind::Codex,
             title: "Ship change".into(),
             objective: "Implement safely".into(),
             workspace: root.to_string_lossy().into(),
@@ -2927,6 +3285,260 @@ mod tests {
                 && event.message.contains("exit 0")
                 && event.message.contains("npm test")
         }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupt_for_shutdown_then_restart_recovers_interrupted_tasks_as_needs_input() {
+        let root = workspace();
+        let state_path = root.join("autopilot.json");
+        let mut controller = AutopilotController::new(state_path.clone()).unwrap();
+        controller.set_connection(true, "ready");
+        let saved = controller.save_plan(valid_input(&root)).unwrap();
+        let plan_id = saved.plan.as_ref().unwrap().plan_id.clone();
+        controller.approve_plan(&plan_id, 1).unwrap();
+        controller.start(&plan_id, 1).unwrap();
+        controller.reserve_task_bound("code").unwrap();
+        controller.interrupt_for_shutdown().unwrap();
+        drop(controller);
+
+        let mut reopened = AutopilotController::new(state_path).unwrap();
+        reopened.set_connection(true, "ready");
+        let plan = reopened.snapshot().plan.unwrap();
+        assert_eq!(plan.status, "interrupted");
+        let code = plan.tasks.iter().find(|t| t.id == "code").unwrap();
+        assert_eq!(code.status, "needsInput");
+        reopened
+            .respond_gate(&plan_id, "code", "retry cleanly", false, true)
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn approve_plan_rejects_interrupted_plan_with_unresolved_needs_input_tasks() {
+        let root = workspace();
+        let state_path = root.join("autopilot.json");
+        let mut controller = AutopilotController::new(state_path.clone()).unwrap();
+        controller.set_connection(true, "ready");
+        let saved = controller.save_plan(valid_input(&root)).unwrap();
+        let plan_id = saved.plan.as_ref().unwrap().plan_id.clone();
+        controller.approve_plan(&plan_id, 1).unwrap();
+        controller.start(&plan_id, 1).unwrap();
+        controller.reserve_task_bound("code").unwrap();
+        drop(controller);
+
+        let mut reopened = AutopilotController::new(state_path).unwrap();
+        assert!(reopened.approve_plan(&plan_id, 1).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn multi_needs_input_stays_in_needs_input_until_last_gate_resolved() {
+        let root = workspace();
+        let mut controller = AutopilotController::new(root.join("autopilot.json")).unwrap();
+        controller.set_connection(true, "ready");
+        let saved = controller.save_plan(valid_input(&root)).unwrap();
+        let plan_id = saved.plan.as_ref().unwrap().plan_id.clone();
+        controller.approve_plan(&plan_id, 1).unwrap();
+        controller.start(&plan_id, 1).unwrap();
+        {
+            let plan = controller.state.plan.as_mut().unwrap();
+            plan.status = "needsInput".into();
+            plan.tasks[0].status = "needsInput".into();
+            plan.tasks[1].status = "needsInput".into();
+        }
+        let after_first = controller
+            .respond_gate(&plan_id, "test", "retry test", false, true)
+            .unwrap();
+        assert_eq!(after_first.plan.as_ref().unwrap().status, "needsInput");
+        let after_second = controller
+            .respond_gate(&plan_id, "code", "retry code", false, true)
+            .unwrap();
+        assert_eq!(after_second.plan.as_ref().unwrap().status, "running");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn next_ready_task_does_not_return_task_with_exhausted_attempts() {
+        let root = workspace();
+        let mut controller = AutopilotController::new(root.join("autopilot.json")).unwrap();
+        controller.set_connection(true, "ready");
+        let saved = controller.save_plan(valid_input(&root)).unwrap();
+        let plan_id = saved.plan.as_ref().unwrap().plan_id.clone();
+        controller.approve_plan(&plan_id, 1).unwrap();
+        controller.start(&plan_id, 1).unwrap();
+        controller.state.plan.as_mut().unwrap().tasks[0].attempts = 2;
+        assert!(controller.next_ready_task().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn save_plan_allows_new_plan_id_after_terminal_plan() {
+        let root = workspace();
+        let mut controller = AutopilotController::new(root.join("autopilot.json")).unwrap();
+        controller.set_connection(true, "ready");
+        let saved = controller.save_plan(valid_input(&root)).unwrap();
+        let first_id = saved.plan.as_ref().unwrap().plan_id.clone();
+        controller.begin_cancel(&first_id).unwrap();
+        controller.finish_cancel(&first_id).unwrap();
+
+        let second = controller.save_plan(valid_input(&root)).unwrap();
+        let second_plan = second.plan.as_ref().unwrap();
+        assert_eq!(second_plan.status, "draft");
+        assert_ne!(second_plan.plan_id, first_id);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn update_turn_usage_is_monotonic_and_unscoped_human_request_matches() {
+        let root = workspace();
+        let mut controller = AutopilotController::new(root.join("autopilot.json")).unwrap();
+        controller.set_connection(true, "ready");
+        let saved = controller.save_plan(valid_input(&root)).unwrap();
+        let plan_id = saved.plan.as_ref().unwrap().plan_id.clone();
+        controller.approve_plan(&plan_id, 1).unwrap();
+        controller.start(&plan_id, 1).unwrap();
+        let id = controller.reserve_task_bound("code").unwrap();
+        let id = controller
+            .attach_turn_bound(&id, "th-1", "tu-1")
+            .unwrap();
+        controller.update_turn_usage_bound(&id, 1000, 500).unwrap();
+        // A lower per-inference snapshot must not reset active_output_tokens downward and double-count later.
+        controller.update_turn_usage_bound(&id, 1000, 100).unwrap();
+        controller.update_turn_usage_bound(&id, 1000, 300).unwrap();
+        let task = &controller.snapshot().plan.unwrap().tasks[0];
+        assert_eq!(task.output_tokens, 500);
+
+        // Unscoped HumanRequest mirrored onto active turn must be answerable via pending_request_exact.
+        let req = HumanRequest {
+            request_id: json!(11),
+            method: "item/commandExecution/requestApproval".into(),
+            thread_id: None,
+            turn_id: None,
+            params: json!({"command": "npm test"}),
+        };
+        controller.set_human_requests_bound(&id, vec![req]).unwrap();
+        assert!(controller
+            .pending_request_exact(&plan_id, 1, "code", &json!(11), "th-1", "tu-1")
+            .is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn caps_exceeded_ignores_paused_and_human_wait_time() {
+        let root = workspace();
+        let mut controller = AutopilotController::new(root.join("autopilot.json")).unwrap();
+        controller.set_connection(true, "ready");
+        let mut input = valid_input(&root);
+        input.limits.max_runtime_minutes = 5;
+        let saved = controller.save_plan(input).unwrap();
+        let plan_id = saved.plan.as_ref().unwrap().plan_id.clone();
+        controller.approve_plan(&plan_id, 1).unwrap();
+        controller.start(&plan_id, 1).unwrap();
+        // Simulate a plan that started 2 hours ago wall-clock, but only ran 60s actively before pausing.
+        {
+            let plan = controller.state.plan.as_mut().unwrap();
+            plan.run_started_at = Some(now().saturating_sub(7200));
+            plan.active_runtime_secs = 60;
+            plan.active_slice_started_at = None;
+            plan.status = "paused".into();
+        }
+        let plan = controller.state.plan.as_ref().unwrap();
+        assert!(!caps_exceeded(plan));
+        assert!(controller.remaining_runtime().as_secs() >= 230);
+
+        // When active_runtime_secs reaches the 5-minute limit (300s), cap triggers.
+        controller.state.plan.as_mut().unwrap().active_runtime_secs = 300;
+        assert!(caps_exceeded(controller.state.plan.as_ref().unwrap()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn startup_recovers_from_bak_when_main_missing_and_quarantines_corrupt_json() {
+        let root = workspace();
+        let state_path = root.join("autopilot.json");
+        let mut controller = AutopilotController::new(state_path.clone()).unwrap();
+        let saved = controller.save_plan(valid_input(&root)).unwrap();
+        let original_id = saved.plan.as_ref().unwrap().plan_id.clone();
+        drop(controller);
+
+        // Case 1: main missing, .bak exists -> recovers from .bak.
+        let bak_path = state_path.with_extension("json.bak");
+        fs::rename(&state_path, &bak_path).unwrap();
+        let recovered = AutopilotController::new_lenient(state_path.clone());
+        assert_eq!(
+            recovered.snapshot().plan.as_ref().unwrap().plan_id,
+            original_id
+        );
+        assert!(state_path.exists());
+
+        // Case 2: corrupt JSON -> quarantined without panic, empty state initialized.
+        fs::write(&state_path, "{ not valid json !!!").unwrap();
+        let quarantined = AutopilotController::new_lenient(state_path.clone());
+        assert!(quarantined.snapshot().plan.is_none());
+        assert!(quarantined
+            .snapshot()
+            .events
+            .iter()
+            .any(|e| e.kind == "recovery" && e.message.contains("quarantined")));
+        let has_corrupt_file = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_corrupt_file);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn provider_defaults_to_codex_for_v030_json_and_persists_antigravity() {
+        let root = workspace();
+        let state_path = root.join("autopilot.json");
+
+        // v0.3.0 payload without schemaVersion/provider/activeRuntimeSecs
+        let v030 = json!({
+            "schemaVersion": 1,
+            "nextEventId": 1,
+            "plan": {
+                "planId": "legacy-plan",
+                "revision": 1,
+                "approvedRevision": null,
+                "title": "Legacy",
+                "objective": "Compat",
+                "workspace": root.to_string_lossy(),
+                "status": "draft",
+                "pauseRequested": false,
+                "createdAt": 1,
+                "updatedAt": 1,
+                "runStartedAt": null,
+                "limits": {
+                    "maxAttempts": 2,
+                    "maxRuntimeMinutes": 30,
+                    "maxTokens": 10000,
+                    "maxParallel": 1
+                },
+                "totalInputTokens": 0,
+                "totalOutputTokens": 0,
+                "tasks": []
+            },
+            "events": []
+        });
+        fs::write(&state_path, serde_json::to_vec_pretty(&v030).unwrap()).unwrap();
+        let loaded = AutopilotController::new(state_path.clone()).unwrap();
+        assert_eq!(loaded.active_provider(), ProviderKind::Codex);
+        assert_eq!(loaded.snapshot().plan.unwrap().provider, ProviderKind::Codex);
+
+        // Save new plan with Antigravity provider and verify persistence across reopen.
+        let mut controller = AutopilotController::new(root.join("agy.json")).unwrap();
+        let mut agy_input = valid_input(&root);
+        agy_input.provider = ProviderKind::Antigravity;
+        controller.save_plan(agy_input).unwrap();
+        assert_eq!(controller.active_provider(), ProviderKind::Antigravity);
+        let reopened = AutopilotController::new(root.join("agy.json")).unwrap();
+        assert_eq!(reopened.active_provider(), ProviderKind::Antigravity);
+        assert_eq!(
+            reopened.snapshot().plan.unwrap().provider,
+            ProviderKind::Antigravity
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }
