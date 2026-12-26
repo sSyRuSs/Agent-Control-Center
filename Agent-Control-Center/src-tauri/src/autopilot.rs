@@ -272,7 +272,10 @@ impl AutopilotController {
     }
 
     /// Never fails on startup: if `autopilot.json` is corrupt, quarantines it to
-    /// `autopilot.corrupt.<ts>.json` and starts cleanly with a visible warning.
+    /// `autopilot.corrupt.<ts>.json`, attempts recovery from a valid `.bak` if one
+    /// exists, and otherwise starts cleanly with a visible warning. If quarantine
+    /// rename fails while `autopilot.json` still exists, starts degraded with
+    /// `persistence_blocked = true` instead of overwriting the corrupt file.
     pub fn new_lenient(path: PathBuf) -> Self {
         match Self::new(path.clone()) {
             Ok(controller) => controller,
@@ -280,11 +283,45 @@ impl AutopilotController {
                 let mut notice = error;
                 if path.exists() {
                     let quarantine = path.with_file_name(format!("autopilot.corrupt.{}.json", now()));
-                    if fs::rename(&path, &quarantine).is_ok() {
-                        notice = format!(
-                            "Recovered from corrupt autopilot state (quarantined to {}): {notice}",
-                            quarantine.display()
-                        );
+                    match fs::rename(&path, &quarantine) {
+                        Ok(()) => {
+                            notice = format!(
+                                "Recovered from corrupt autopilot state (quarantined to {}): {notice}",
+                                quarantine.display()
+                            );
+                            let backup = path.with_extension("json.bak");
+                            if backup.is_file() {
+                                if let Ok(bytes) = fs::read(&backup) {
+                                    if let Ok(backup_state) =
+                                        serde_json::from_slice::<PersistedAutopilot>(&bytes)
+                                    {
+                                        if let Ok(controller) = Self::from_loaded_state(
+                                            path.clone(),
+                                            backup_state,
+                                            true,
+                                            Some(notice.clone()),
+                                        ) {
+                                            return controller;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(rename_err) => {
+                            let msg = format!(
+                                "Autopilot state is corrupt and could not be quarantined ({rename_err}): {notice}"
+                            );
+                            return Self {
+                                path,
+                                state: PersistedAutopilot::default(),
+                                execution_available: false,
+                                connection_message: msg,
+                                provider_statuses: default_provider_statuses(),
+                                persistence_blocked: true,
+                                stream_events: HashMap::new(),
+                                stream_previews: HashMap::new(),
+                            };
+                        }
                     }
                 }
                 Self::from_loaded_state(path, PersistedAutopilot::default(), false, Some(notice))
@@ -372,14 +409,6 @@ impl AutopilotController {
         Ok(controller)
     }
 
-    pub fn new_default() -> Result<Self, String> {
-        let dir = dirs::data_local_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("AgentControlCenter");
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        Self::new(dir.join("autopilot.json"))
-    }
-
     pub fn new_default_lenient() -> Self {
         let dir = dirs::data_local_dir()
             .unwrap_or_else(std::env::temp_dir)
@@ -428,6 +457,7 @@ impl AutopilotController {
         }
     }
 
+    #[cfg(test)]
     pub fn set_connection(&mut self, available: bool, message: impl Into<String>) {
         let active = self.active_provider();
         let _ = self.set_provider_status(active, available, message);
@@ -747,6 +777,16 @@ impl AutopilotController {
     ) -> Result<AutopilotSnapshot, String> {
         if self.persistence_blocked {
             return Err(self.connection_message.clone());
+        }
+        if retry {
+            let provider = self.active_provider();
+            if !self.provider_available(provider) {
+                return Err(format!(
+                    "{} execution is unavailable: {}",
+                    provider.display_name(),
+                    self.connection_message
+                ));
+            }
         }
         let plan = self.plan_mut(plan_id)?;
         if !matches!(plan.status.as_str(), "needsInput" | "interrupted") {
@@ -1190,9 +1230,10 @@ impl AutopilotController {
         task_id: &str,
         events: Vec<AppServerEvent>,
     ) -> Result<(), String> {
+        let provider_name = self.active_provider().display_name();
         let mut changed = false;
         for event in events {
-            match normalize_transport_event(task_id, event) {
+            match normalize_transport_event(task_id, provider_name, event) {
                 NormalizedTransportEvent::Drop => {}
                 NormalizedTransportEvent::Add {
                     kind,
@@ -1361,6 +1402,21 @@ impl AutopilotController {
     pub fn fail_dispatch(&mut self, task_id: &str, message: &str) -> Result<(), String> {
         let plan = self.state.plan.as_mut().ok_or("No autopilot plan")?;
         if plan.status == "cancelling" {
+            let task = plan
+                .tasks
+                .iter_mut()
+                .find(|task| task.id == task_id)
+                .ok_or("Unknown task")?;
+            if matches!(task.status.as_str(), "running" | "needsInput") {
+                task.status = "cancelled".into();
+                task.human_requests.clear();
+                task.summary = message.into();
+                task.finished_at = Some(now());
+                pause_active_runtime_slice(plan);
+                plan.updated_at = now();
+                self.event("run", Some(task_id.into()), message.into());
+                return self.persist();
+            }
             return Ok(());
         }
         let task = plan
@@ -1368,10 +1424,11 @@ impl AutopilotController {
             .iter_mut()
             .find(|task| task.id == task_id)
             .ok_or("Unknown task")?;
-        if task.status != "running" {
+        if !matches!(task.status.as_str(), "running" | "needsInput") {
             return Ok(());
         }
         task.status = "needsInput".into();
+        task.human_requests.clear();
         task.summary = message.into();
         task.finished_at = Some(now());
         pause_active_runtime_slice(plan);
@@ -2080,7 +2137,11 @@ pub fn parse_outcome(value: &Value) -> Result<StructuredOutcome, String> {
     }
 }
 
-fn normalize_transport_event(task_id: &str, event: AppServerEvent) -> NormalizedTransportEvent {
+fn normalize_transport_event(
+    task_id: &str,
+    provider_name: &str,
+    event: AppServerEvent,
+) -> NormalizedTransportEvent {
     let method = event.method.as_str();
     let params = &event.params;
     let turn_id = transport_turn_id(params);
@@ -2096,7 +2157,7 @@ fn normalize_transport_event(task_id: &str, event: AppServerEvent) -> Normalized
         "thread/tokenUsage/updated" | "turn/diff/updated" => NormalizedTransportEvent::Drop,
         "turn/started" => NormalizedTransportEvent::Add {
             kind: "lifecycle",
-            message: "Codex turn started".into(),
+            message: format!("{provider_name} turn started"),
             stream_key: None,
         },
         "turn/completed" => {
@@ -2110,9 +2171,9 @@ fn normalize_transport_event(task_id: &str, event: AppServerEvent) -> Normalized
             let (kind, message) = match error {
                 Some(error) => (
                     "error",
-                    format!("Codex turn {status}: {}", bounded_event_text(error)),
+                    format!("{provider_name} turn {status}: {}", bounded_event_text(error)),
                 ),
-                None => ("lifecycle", format!("Codex turn {status}")),
+                None => ("lifecycle", format!("{provider_name} turn {status}")),
             };
             NormalizedTransportEvent::FinishTurn {
                 kind,
@@ -2136,9 +2197,11 @@ fn normalize_transport_event(task_id: &str, event: AppServerEvent) -> Normalized
                 prefix: "Command produced output: ",
                 // Output often contains source, credentials, or huge test logs.
                 // Durable history keeps only bounded size counters.
-                delta: (count > 0)
-                    .then(|| format!("+{count} chars "))
-                    .unwrap_or_default(),
+                delta: if count > 0 {
+                    format!("+{count} chars ")
+                } else {
+                    String::new()
+                },
             }
         }
         "item/fileChange/outputDelta" => NormalizedTransportEvent::Drop,
@@ -2163,7 +2226,7 @@ fn normalize_transport_event(task_id: &str, event: AppServerEvent) -> Normalized
         "transport/warning" => NormalizedTransportEvent::Add {
             kind: "error",
             message: format!(
-                "App Server warning: {}",
+                "{provider_name} warning: {}",
                 string_at(params, &["message"]).unwrap_or_else(|| "unknown warning".into())
             ),
             stream_key: None,
@@ -2171,7 +2234,7 @@ fn normalize_transport_event(task_id: &str, event: AppServerEvent) -> Normalized
         "error" => NormalizedTransportEvent::Add {
             kind: "error",
             message: format!(
-                "App Server error: {}",
+                "{provider_name} error: {}",
                 params
                     .pointer("/error/message")
                     .and_then(Value::as_str)
@@ -2773,6 +2836,7 @@ mod tests {
     fn retrying_changed_implementation_invalidates_downstream_evidence() {
         let root = workspace();
         let mut controller = AutopilotController::new(root.join("state.json")).unwrap();
+        controller.set_provider_status(ProviderKind::Codex, true, "ready");
         let plan = controller
             .save_plan(valid_input(&root))
             .unwrap()
@@ -3472,7 +3536,8 @@ mod tests {
         );
         assert!(state_path.exists());
 
-        // Case 2: corrupt JSON -> quarantined without panic, empty state initialized.
+        // Case 2: corrupt JSON with no valid .bak -> quarantined without panic, empty state initialized.
+        let _ = fs::remove_file(&bak_path);
         fs::write(&state_path, "{ not valid json !!!").unwrap();
         let quarantined = AutopilotController::new_lenient(state_path.clone());
         assert!(quarantined.snapshot().plan.is_none());
@@ -3539,6 +3604,150 @@ mod tests {
             reopened.snapshot().plan.unwrap().provider,
             ProviderKind::Antigravity
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corrupt_main_with_valid_bak_quarantines_corrupt_and_recovers_bak() {
+        let root = workspace();
+        let state_path = root.join("autopilot.json");
+        let mut controller = AutopilotController::new(state_path.clone()).unwrap();
+        let saved = controller
+            .save_plan(valid_input(&root))
+            .unwrap()
+            .plan
+            .unwrap();
+        // Copy valid state to .bak, then corrupt the main file.
+        fs::copy(&state_path, state_path.with_extension("json.bak")).unwrap();
+        fs::write(&state_path, "{half-written").unwrap();
+
+        let recovered = AutopilotController::new_lenient(state_path.clone());
+        let recovered_plan = recovered
+            .snapshot()
+            .plan
+            .expect("should recover plan from surviving .bak");
+        assert_eq!(recovered_plan.plan_id, saved.plan_id);
+        let has_corrupt = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_corrupt);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fail_dispatch_clears_human_requests_on_needs_input_and_cancels_during_cancelling() {
+        let root = workspace();
+        let mut controller = AutopilotController::new(root.join("state.json")).unwrap();
+        controller.set_provider_status(ProviderKind::Codex, true, "ready");
+        let plan = controller
+            .save_plan(valid_input(&root))
+            .unwrap()
+            .plan
+            .unwrap();
+        controller
+            .approve_plan(&plan.plan_id, plan.revision)
+            .unwrap();
+        controller.start(&plan.plan_id, plan.revision).unwrap();
+        let reserved = controller.reserve_task_bound("code").unwrap();
+        let attached = controller
+            .attach_turn_bound(&reserved, "thr-1", "turn-1")
+            .unwrap();
+        controller
+            .set_human_requests_bound(
+                &attached,
+                vec![HumanRequest {
+                    request_id: json!(1),
+                    method: "item/commandExecution/requestApproval".into(),
+                    thread_id: Some("thr-1".into()),
+                    turn_id: Some("turn-1".into()),
+                    params: json!({}),
+                }],
+            )
+            .unwrap();
+        // Child dies while task is waiting on HumanRequest: fail_dispatch must clear requests so Retry works.
+        controller
+            .fail_dispatch_bound(&attached, "Codex runtime exited while waiting for human input")
+            .unwrap();
+        let snap = controller.snapshot();
+        let code = snap
+            .plan
+            .as_ref()
+            .unwrap()
+            .tasks
+            .iter()
+            .find(|t| t.id == "code")
+            .unwrap();
+        assert_eq!(code.status, "needsInput");
+        assert!(code.human_requests.is_empty());
+
+        // Retry rejects when provider is unavailable, and succeeds once available again.
+        controller.set_provider_status(ProviderKind::Codex, false, "offline");
+        assert!(controller
+            .respond_gate(&plan.plan_id, "code", "retry", false, true)
+            .is_err());
+        controller.set_provider_status(ProviderKind::Codex, true, "ready");
+        controller
+            .respond_gate(&plan.plan_id, "code", "retry", false, true)
+            .unwrap();
+
+        // Dispatch failure during cancelling marks task cancelled immediately.
+        let reserved2 = controller.reserve_task_bound("code").unwrap();
+        let _active = controller.begin_cancel(&plan.plan_id).unwrap();
+        controller
+            .fail_dispatch_bound(&reserved2, "dispatch aborted during cancel")
+            .unwrap();
+        let snap2 = controller.snapshot();
+        let code2 = snap2
+            .plan
+            .unwrap()
+            .tasks
+            .into_iter()
+            .find(|t| t.id == "code")
+            .unwrap();
+        assert_eq!(code2.status, "cancelled");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_transport_events_use_antigravity_provider_labels() {
+        let root = workspace();
+        let mut controller = AutopilotController::new(root.join("agy-events.json")).unwrap();
+        controller.set_provider_status(ProviderKind::Antigravity, true, "ready");
+        let mut input = valid_input(&root);
+        input.provider = ProviderKind::Antigravity;
+        let plan = controller.save_plan(input).unwrap().plan.unwrap();
+        controller
+            .approve_plan(&plan.plan_id, plan.revision)
+            .unwrap();
+        controller.start(&plan.plan_id, plan.revision).unwrap();
+        let reserved = controller.reserve_task_bound("code").unwrap();
+        let attached = controller
+            .attach_turn_bound(&reserved, "agy-thr-1", "agy-turn-1")
+            .unwrap();
+        controller
+            .record_transport_events_bound(
+                &attached,
+                vec![
+                    AppServerEvent {
+                        method: "turn/started".into(),
+                        params: json!({}),
+                    },
+                    AppServerEvent {
+                        method: "transport/warning".into(),
+                        params: json!({ "message": "rate limited" }),
+                    },
+                ],
+            )
+            .unwrap();
+        let events = controller.snapshot().events;
+        assert!(events
+            .iter()
+            .any(|e| e.message == "Antigravity turn started"));
+        assert!(events
+            .iter()
+            .any(|e| e.message.contains("Antigravity warning: rate limited")));
+        assert!(!events.iter().any(|e| e.message.contains("Codex turn")));
         fs::remove_dir_all(root).unwrap();
     }
 }

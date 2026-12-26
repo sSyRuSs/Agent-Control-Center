@@ -118,11 +118,6 @@ pub struct SettingsService {
 }
 
 impl SettingsService {
-    pub fn new() -> Result<Self, String> {
-        let home = default_codex_home().ok_or("Cannot locate Codex home")?;
-        Self::with_home(home)
-    }
-
     /// Never fails on startup, even when `~/.codex` or `~/.gemini` does not exist yet.
     pub fn new_lenient() -> Self {
         let codex_candidate = default_codex_home().unwrap_or_else(|| PathBuf::from(".codex"));
@@ -154,6 +149,7 @@ impl SettingsService {
         }
     }
 
+    #[cfg(test)]
     fn with_home(home: PathBuf) -> Result<Self, String> {
         if !home.is_dir() {
             return Err(format!("Codex home is unavailable: {}", home.display()));
@@ -169,6 +165,7 @@ impl SettingsService {
         })
     }
 
+    #[cfg(test)]
     pub fn get(&self) -> ModelSettings {
         self.get_for_provider(ProviderKind::Codex)
     }
@@ -180,6 +177,7 @@ impl SettingsService {
         }
     }
 
+    #[cfg(test)]
     pub fn save(
         &self,
         role_key: &str,
@@ -309,7 +307,9 @@ impl SettingsService {
             .parse::<DocumentMut>()
             .map_err(|e| format!("Configuration is malformed TOML: {e}"))?;
         replace_root_string(&mut doc, "model", model);
-        if !effort.is_empty() {
+        if effort.is_empty() {
+            doc.as_table_mut().remove("model_reasoning_effort");
+        } else {
             replace_root_string(&mut doc, "model_reasoning_effort", effort);
         }
         let replacement = doc.to_string();
@@ -534,7 +534,12 @@ impl SettingsService {
         }
         if self.probe_agy_cli {
             if let Ok(bin) = antigravity_cli::discover_antigravity_binary() {
-                if let Ok(output) = Command::new(&bin).arg("models").output() {
+                let mut command = Command::new(&bin);
+                command.arg("models");
+                if let Ok(output) = crate::runtime::run_command_with_timeout(
+                    &mut command,
+                    std::time::Duration::from_secs(5),
+                ) {
                     if output.status.success() {
                         let stdout = String::from_utf8_lossy(&output.stdout);
                         let parsed = parse_agy_models_output(&stdout);
@@ -549,14 +554,11 @@ impl SettingsService {
                 }
             }
         }
-        let fallback = (
+        // Do not cache the static fallback so Reload picks up a newly installed `agy` binary.
+        (
             parse_agy_models_output(STATIC_AGY_MODELS),
             "built-in Antigravity catalog".into(),
-        );
-        if let Ok(mut cache) = self.agy_catalog_cache.lock() {
-            *cache = Some(fallback.clone());
-        }
-        fallback
+        )
     }
 
     fn read_codex_catalog(&self, codex_home: &Path) -> (Vec<ModelOption>, String, String) {
@@ -890,15 +892,8 @@ pub fn parse_agy_models_output(stdout: &str) -> Vec<ModelOption> {
                 .find(|candidate| efforts.iter().any(|e| e == candidate))
                 .map(str::to_owned)
                 .unwrap_or_else(|| efforts[0].clone());
-            let id = group
-                .variants
-                .iter()
-                .find(|(_, e)| e.as_deref() == Some(default_effort.as_str()))
-                .or_else(|| group.variants.first())
-                .map(|(slug, _)| slug.clone())
-                .unwrap_or(key);
             result.push(ModelOption {
-                id,
+                id: key,
                 label: group.base_label,
                 efforts,
                 default_effort,
@@ -976,6 +971,13 @@ fn resolve_antigravity_display_model(
         .find(|m| m.id == trimmed || m.label.eq_ignore_ascii_case(trimmed))
     {
         return Some((opt.id.clone(), opt.default_effort.clone()));
+    }
+    // Match variant slug form like "gemini-4-neon-high".
+    let (base_slug, _, slug_effort) = split_agy_effort_variant(trimmed, trimmed);
+    if let Some(effort) = slug_effort {
+        if let Some(opt) = catalog.iter().find(|m| m.id == base_slug) {
+            return Some((opt.id.clone(), effort));
+        }
     }
     // Match "<Label> (<Effort>)" form.
     for effort in EFFORT_ORDER {
@@ -1300,7 +1302,7 @@ gemini-pro-orchestrator-neon  Orchestrator (Neon)
         let options = parse_agy_models_output(sample);
         assert_eq!(options.len(), 2);
         let neon = options.iter().find(|m| m.label == "Gemini Neon").unwrap();
-        assert_eq!(neon.id, "gemini-4-neon-high");
+        assert_eq!(neon.id, "gemini-4-neon");
         assert_eq!(neon.efforts, vec!["high", "xhigh"]);
         assert_eq!(neon.default_effort, "high");
 
@@ -1338,7 +1340,7 @@ gemini-pro-orchestrator-neon  Orchestrator (Neon)
         assert_eq!(initial.provider, "antigravity");
         let planner = initial.roles.iter().find(|r| r.key == "planner").unwrap();
         assert!(planner.editable);
-        assert_eq!(planner.model, "gemini-4-neon-high");
+        assert_eq!(planner.model, "gemini-4-neon");
         assert_eq!(planner.effort, "high");
 
         let saved_planner = service
@@ -1376,8 +1378,8 @@ gemini-pro-orchestrator-neon  Orchestrator (Neon)
             .save_for_provider(
                 ProviderKind::Antigravity,
                 "coder",
-                "gemini-helium-high",
-                "high",
+                "gemini-4-neon",
+                "xhigh",
                 &coder.revision,
             )
             .unwrap();
@@ -1388,11 +1390,8 @@ gemini-pro-orchestrator-neon  Orchestrator (Neon)
         );
         let parsed_roles_after: Value =
             serde_json::from_str(&fs::read_to_string(&roles_path).unwrap()).unwrap();
-        assert_eq!(
-            parsed_roles_after["roles"]["coder"]["model"],
-            "gemini-helium-high"
-        );
-        assert_eq!(parsed_roles_after["roles"]["coder"]["effort"], "high");
+        assert_eq!(parsed_roles_after["roles"]["coder"]["model"], "gemini-4-neon");
+        assert_eq!(parsed_roles_after["roles"]["coder"]["effort"], "xhigh");
 
         fs::remove_dir_all(root).unwrap();
     }

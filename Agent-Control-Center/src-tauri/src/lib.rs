@@ -528,7 +528,11 @@ fn read_complete_lossy_line<R: BufRead>(
     let mut saw_newline = false;
 
     loop {
-        let available = reader.fill_buf()?;
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
         if available.is_empty() {
             break;
         }
@@ -798,9 +802,9 @@ impl Monitor {
         let requested_provider = filter
             .provider
             .as_deref()
-            .map(str::trim)
-            .filter(|provider| !provider.is_empty() && !provider.eq_ignore_ascii_case("all"));
-        if let Some(provider) = requested_provider {
+            .map(|provider| provider.trim().to_ascii_lowercase())
+            .filter(|provider| !provider.is_empty() && provider != "all");
+        if let Some(provider) = requested_provider.as_deref() {
             if !matches!(provider, "codex" | "antigravity") {
                 return Err("Unsupported provider filter".into());
             }
@@ -822,7 +826,7 @@ impl Monitor {
         }
         if let Some(provider) = requested_provider {
             predicates.push("provider = ?".into());
-            values.push(SqlValue::Text(provider.into()));
+            values.push(SqlValue::Text(provider));
         }
         if let Some(kind) = filter
             .kind
@@ -1322,14 +1326,25 @@ impl Monitor {
             field(v, "cwd"),
             field(v, "workspace"),
             field(&v["metadata"], "workspace"),
+            v.get("workspacePaths")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            v.pointer("/init/workspacePaths/0")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
         ]
         .into_iter()
         .find(|s| !s.is_empty())
         .unwrap_or("");
         let model = [
             field(&v["init"], "model"),
+            field(&v["init"], "modelName"),
             field(v, "model"),
+            field(v, "modelName"),
             field(&v["metadata"], "model"),
+            field(&v["metadata"], "modelName"),
         ]
         .into_iter()
         .find(|s| !s.is_empty())
@@ -1444,6 +1459,28 @@ impl Monitor {
                 }
             }
 
+            if let Some(sub_info) = step.get("subagent_info").filter(|s| s.is_object()) {
+                if let Some(sub_role) = delegated_role(sub_info) {
+                    let identity = delegated_identity(sub_info).unwrap_or_else(|| {
+                        format!("/root/{}", sub_role.to_ascii_lowercase().replace(' ', "-"))
+                    });
+                    let prompt = [
+                        field(sub_info, "prompt"),
+                        field(sub_info, "task"),
+                        field(sub_info, "description"),
+                    ]
+                    .into_iter()
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("");
+                    delegations.push((
+                        identity,
+                        sub_role,
+                        prompt.to_owned(),
+                        "Observed via Antigravity subagent".into(),
+                    ));
+                }
+            }
+
             if !tool_name.is_empty() {
                 extract_antigravity_tool_effect(
                     agent,
@@ -1508,11 +1545,17 @@ impl Monitor {
                 events.push(("turn", format!("Antigravity turn {mapped}")));
             }
             if let Some((input, output)) = extract_usage_pair(&res["usage"]) {
-                token_record = Some((
-                    format!("agy\u{1f}{conv_id}\u{1f}result\u{1f}{at}\u{1f}{input}\u{1f}{output}"),
-                    input,
-                    output,
-                ));
+                // `result.usage` is cumulative for the conversation; credit only any positive delta
+                // beyond tokens already credited by `step_update.usage` to avoid double-counting.
+                let delta_in = input.saturating_sub(agent.input_tokens);
+                let delta_out = output.saturating_sub(agent.output_tokens);
+                if delta_in > 0 || delta_out > 0 {
+                    token_record = Some((
+                        format!("agy\u{1f}{conv_id}\u{1f}result\u{1f}{at}\u{1f}{input}\u{1f}{output}"),
+                        delta_in,
+                        delta_out,
+                    ));
+                }
             }
         } else if !msg_role.is_empty() {
             // Trajectory transcript format (`transcript.jsonl` from Antigravity App/IDE/CLI)
@@ -2061,13 +2104,9 @@ fn extract_antigravity_tool_effect(
             items.push(params);
         }
         for sub in items {
-            let role = delegated_role(sub).unwrap_or_else(|| {
-                let raw = [field(sub, "Role"), field(sub, "role"), field(sub, "TypeName")]
-                    .into_iter()
-                    .find(|s| !s.is_empty())
-                    .unwrap_or("coder");
-                normalize_role(raw)
-            });
+            let Some(role) = delegated_role(sub) else {
+                continue;
+            };
             let identity = delegated_identity(sub)
                 .unwrap_or_else(|| format!("/root/{}", role.to_ascii_lowercase().replace(' ', "-")));
             let prompt = [field(sub, "Prompt"), field(sub, "prompt"), field(sub, "message")]
@@ -2200,7 +2239,10 @@ fn parse_csv_line(line: &str) -> Vec<String> {
             }
         } else {
             match c {
-                '"' if current.is_empty() => in_quotes = true,
+                '"' if current.trim().is_empty() => {
+                    current.clear();
+                    in_quotes = true;
+                }
                 ',' => {
                     fields.push(current.trim().to_owned());
                     current.clear();
@@ -2389,19 +2431,30 @@ fn save_autopilot_plan(
             continue;
         }
         if let Some(role) = current.roles.iter().find(|role| role.key == task.role) {
-            if task
+            let model_inherited = task
                 .model
                 .as_deref()
-                .is_none_or(|value| value.trim().is_empty())
-            {
+                .is_none_or(|value| value.trim().is_empty());
+            if model_inherited {
                 task.model = Some(role.model.clone());
             }
+            let effective_model = task.model.as_deref().map(str::trim).unwrap_or("");
+            let catalog_model = current.models.iter().find(|m| m.id == effective_model);
+            let supports_effort = catalog_model.map(|m| !m.efforts.is_empty()).unwrap_or(true);
             if task
                 .effort
                 .as_deref()
                 .is_none_or(|value| value.trim().is_empty())
             {
-                task.effort = Some(role.effort.clone());
+                if !supports_effort {
+                    task.effort = Some(String::new());
+                } else if model_inherited || effective_model == role.model {
+                    task.effort = Some(role.effort.clone());
+                } else if let Some(model_opt) = catalog_model {
+                    task.effort = Some(model_opt.default_effort.clone());
+                }
+            } else if !supports_effort {
+                task.effort = Some(String::new());
             }
         }
     }
@@ -2492,17 +2545,31 @@ fn cancel_autopilot_blocking(
     for original in active {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut identity = original.clone();
+        let mut dispatch_aborted = false;
         while identity.turn_id.is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
-            let current = state
-                .lock()
-                .map_err(|e| e.to_string())?
-                .identity_for(&identity.task_id);
+            let (current, still_running) = {
+                let controller = state.lock().map_err(|e| e.to_string())?;
+                let current = controller.identity_for(&identity.task_id);
+                let still_running = controller
+                    .task_status_bound(&identity)
+                    .map(|status| status == "running")
+                    .unwrap_or(false);
+                (current, still_running)
+            };
+            if !still_running {
+                dispatch_aborted = true;
+                break;
+            }
             let Some(current) = current else { break };
             if current.plan_id != identity.plan_id || current.revision != identity.revision {
+                dispatch_aborted = true;
                 break;
             }
             identity = current;
+        }
+        if dispatch_aborted {
+            continue;
         }
         if identity.turn_id.is_empty() {
             force_shutdown = true;
@@ -2717,6 +2784,12 @@ fn wait_for_human_gate_resolution(
             return false;
         }
         if !client.is_alive() {
+            if let Some(runtime) = handle.try_state::<AutopilotRuntime>() {
+                let stale = runtime.client.lock().ok().and_then(|mut slot| slot.take());
+                if let Some(stale) = stale {
+                    stale.shutdown();
+                }
+            }
             if let Some(state) = handle.try_state::<Mutex<autopilot::AutopilotController>>() {
                 if let Ok(mut controller) = state.lock() {
                     let msg = format!(
@@ -2906,33 +2979,45 @@ fn wait_for_managed_turn(
     }
 }
 
-fn probe_and_publish_providers(
-    handle: &tauri::AppHandle,
-    last_codex: &mut Option<runtime::ProviderAvailability>,
-    last_agy: &mut Option<runtime::ProviderAvailability>,
-) {
-    let codex_status = app_server::probe_binary_available();
-    let agy_status = antigravity_cli::probe_binary_available();
-    let changed = last_codex.as_ref() != Some(&codex_status)
-        || last_agy.as_ref() != Some(&agy_status);
-    if !changed {
-        return;
-    }
-    *last_codex = Some(codex_status.clone());
-    *last_agy = Some(agy_status.clone());
+fn probe_and_publish_providers(handle: &tauri::AppHandle) {
+    let alive_provider = handle.try_state::<AutopilotRuntime>().and_then(|rt| {
+        rt.client
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().filter(|c| c.is_alive()).map(|c| c.provider()))
+    });
+
+    let codex_status = if alive_provider == Some(runtime::ProviderKind::Codex) {
+        None
+    } else {
+        Some(app_server::probe_binary_available())
+    };
+    let agy_status = if alive_provider == Some(runtime::ProviderKind::Antigravity) {
+        None
+    } else {
+        Some(antigravity_cli::probe_binary_available())
+    };
+
     if let Some(state) = handle.try_state::<Mutex<autopilot::AutopilotController>>() {
         if let Ok(mut controller) = state.lock() {
-            controller.set_provider_status(
-                runtime::ProviderKind::Codex,
-                codex_status.available,
-                codex_status.message,
-            );
-            controller.set_provider_status(
-                runtime::ProviderKind::Antigravity,
-                agy_status.available,
-                agy_status.message,
-            );
-            let _ = handle.emit("autopilot-update", controller.snapshot());
+            let mut changed = false;
+            if let Some(status) = codex_status {
+                changed |= controller.set_provider_status(
+                    runtime::ProviderKind::Codex,
+                    status.available,
+                    status.message,
+                );
+            }
+            if let Some(status) = agy_status {
+                changed |= controller.set_provider_status(
+                    runtime::ProviderKind::Antigravity,
+                    status.available,
+                    status.message,
+                );
+            }
+            if changed {
+                let _ = handle.emit("autopilot-update", controller.snapshot());
+            }
         }
     }
 }
@@ -3000,9 +3085,7 @@ fn ensure_runtime_for_provider(
 }
 
 fn run_autopilot_worker(handle: tauri::AppHandle) {
-    let mut last_codex_status: Option<runtime::ProviderAvailability> = None;
-    let mut last_agy_status: Option<runtime::ProviderAvailability> = None;
-    probe_and_publish_providers(&handle, &mut last_codex_status, &mut last_agy_status);
+    probe_and_publish_providers(&handle);
     let mut last_probe = Instant::now();
     let mut backoff_secs = 1u64;
 
@@ -3029,8 +3112,8 @@ fn run_autopilot_worker(handle: tauri::AppHandle) {
                     }
                 }
             }
-            if last_probe.elapsed() >= Duration::from_secs(10) {
-                probe_and_publish_providers(&handle, &mut last_codex_status, &mut last_agy_status);
+            if last_probe.elapsed() >= Duration::from_secs(5) {
+                probe_and_publish_providers(&handle);
                 last_probe = Instant::now();
             }
             std::thread::sleep(Duration::from_millis(300));
@@ -3107,27 +3190,28 @@ fn run_autopilot_worker(handle: tauri::AppHandle) {
             }
         };
 
-        let attached = handle
+        let (attached, handed_to_cancel) = handle
             .try_state::<Mutex<autopilot::AutopilotController>>()
             .and_then(|state| {
-                state.lock().ok().and_then(|mut controller| {
+                state.lock().ok().map(|mut controller| {
                     match controller.attach_turn_bound(&reserved, &turn.thread_id, &turn.turn_id) {
-                        Ok(identity) => Some(identity),
+                        Ok(identity) => (Some(identity), false),
                         Err(_) => {
                             // If a concurrent cancel_autopilot started while dispatch was in-flight,
-                            // publish the turn_id so cancel_autopilot can interrupt immediately.
-                            let _ = controller.attach_turn_for_cancel(
+                            // publish the turn_id so cancel_autopilot performs the single interrupt.
+                            let handed = controller.attach_turn_for_cancel(
                                 &reserved,
                                 &turn.thread_id,
                                 &turn.turn_id,
                             );
-                            None
+                            (None, handed)
                         }
                     }
                 })
-            });
+            })
+            .unwrap_or((None, false));
         let Some(attached) = attached else {
-            if client.interrupt(&turn.thread_id, &turn.turn_id).is_err() {
+            if !handed_to_cancel && client.interrupt(&turn.thread_id, &turn.turn_id).is_err() {
                 if let Some(rt) = handle.try_state::<AutopilotRuntime>() {
                     if let Ok(mut slot) = rt.client.lock() {
                         *slot = None;
@@ -3144,6 +3228,7 @@ fn run_autopilot_worker(handle: tauri::AppHandle) {
                                 provider.display_name()
                             ),
                         );
+                        let _ = handle.emit("autopilot-update", controller.snapshot());
                     }
                 }
             }
@@ -4221,5 +4306,69 @@ LIT-004,\"Ray, M.\",excluded,broken_doi
         assert_eq!((&*lead.model, lead.input_tokens, lead.tokens_observed), ("", 0, false));
         let snap = m.snapshot();
         assert_eq!((snap.total_input, snap.total_output), (40, 10));
+    }
+
+    #[test]
+    fn antigravity_ignores_unrecognized_internal_subagents_and_avoids_double_counting_result_usage() {
+        let mut m = activity_monitor();
+        m.ingest_antigravity_value(
+            &json!({
+                "event": "init",
+                "conversation_id": "conv-usage-1",
+                "timestamp": "2026-10-08T00:00:00Z",
+                "init": { "workspacePaths": ["/work/app"], "modelName": "gemini-4-neon" }
+            }),
+            "conv-usage-1",
+        );
+        // Unrecognized internal subagents (`browser`, `self`, `research`) must be ignored.
+        m.ingest_antigravity_value(
+            &json!({
+                "event": "step_update",
+                "conversation_id": "conv-usage-1",
+                "timestamp": "2026-10-08T00:00:01Z",
+                "step_update": {
+                    "step_index": 1,
+                    "step_type": "tool",
+                    "state": "ACTIVE",
+                    "tool_name": "invoke_subagent",
+                    "tool_info": {
+                        "parameters": {
+                            "Subagents": [
+                                { "TypeName": "browser", "Role": "Web Inspector", "Prompt": "Open page" },
+                                { "TypeName": "self", "Role": "Helper", "Prompt": "Think" },
+                                { "TypeName": "research", "Role": "Codebase Researcher", "Prompt": "Read" }
+                            ]
+                        }
+                    },
+                    "usage": { "input_tokens": 100, "output_tokens": 40 }
+                }
+            }),
+            "conv-usage-1",
+        );
+        // Cumulative result.usage equals already-credited step usage -> must NOT double-count.
+        m.ingest_antigravity_value(
+            &json!({
+                "event": "result",
+                "conversation_id": "conv-usage-1",
+                "timestamp": "2026-10-08T00:00:02Z",
+                "result": {
+                    "status": "SUCCESS",
+                    "usage": { "input_tokens": 100, "output_tokens": 40 }
+                }
+            }),
+            "conv-usage-1",
+        );
+
+        let snap = m.snapshot();
+        let agy_agents = snap.agents_by_provider.get("antigravity").unwrap();
+        let planner = agy_agents.iter().find(|a| a.role == "Planner").unwrap();
+        let coder = agy_agents.iter().find(|a| a.role == "Coder").unwrap();
+        assert_eq!(planner.workspace, "/work/app");
+        assert_eq!(planner.model, "gemini-4-neon");
+        assert_eq!((planner.input_tokens, planner.output_tokens), (100, 40));
+        assert!(coder.thread_id.is_empty(), "internal subagents must not fabricate Coder");
+        assert!(coder.task.is_empty());
+        let agy_tokens = snap.tokens_by_provider.get("antigravity").unwrap();
+        assert_eq!((agy_tokens.input, agy_tokens.output), (100, 40));
     }
 }

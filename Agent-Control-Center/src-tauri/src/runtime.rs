@@ -103,7 +103,11 @@ pub fn read_bounded_lossy_line<R: BufRead>(
     let mut saw_any = false;
 
     loop {
-        let available = reader.fill_buf()?;
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
         if available.is_empty() {
             break;
         }
@@ -142,6 +146,89 @@ pub fn read_bounded_lossy_line<R: BufRead>(
     }
     let text = String::from_utf8_lossy(&kept).into_owned();
     Ok(Some((text, truncated)))
+}
+
+#[cfg(windows)]
+pub fn hide_windows_console(command: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+pub fn hide_windows_console(_command: &mut std::process::Command) {}
+
+/// Runs a short CLI probe or metadata command with `hide_windows_console`,
+/// piped stdout/stderr drained on background threads, and a hard timeout that
+/// kills and reaps the child if exceeded.
+pub fn run_command_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    hide_windows_console(cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| format!("Could not spawn command: {error}"))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe.take() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe.take() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(format!(
+                        "Command timed out after {}s",
+                        timeout.as_secs().max(1)
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("Could not wait for command: {error}"));
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 #[derive(Clone, Default)]
@@ -356,5 +443,20 @@ mod tests {
         );
         assert_eq!(ProviderKind::parse("agy"), Some(ProviderKind::Antigravity));
         assert_eq!(ProviderKind::parse("unknown"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_returns_output_and_kills_hung_children() {
+        let mut ok_cmd = std::process::Command::new("sh");
+        ok_cmd.args(["-c", "printf 'hello'"]);
+        let out = run_command_with_timeout(&mut ok_cmd, Duration::from_secs(2)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hello");
+
+        let mut slow_cmd = std::process::Command::new("sh");
+        slow_cmd.args(["-c", "sleep 5"]);
+        let err = run_command_with_timeout(&mut slow_cmd, Duration::from_millis(120)).unwrap_err();
+        assert!(err.contains("timed out"));
     }
 }

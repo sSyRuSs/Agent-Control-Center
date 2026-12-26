@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { AlertCircle, CheckCircle2, Database, LoaderCircle, RefreshCw, Save } from 'lucide-react';
 import { canSaveRoleModel } from './autopilot-logic.js';
@@ -26,19 +26,23 @@ export function ModelSettings() {
   const [loadingError, setLoadingError] = useState('');
   const [saving, setSaving] = useState<string | null>(null);
   const [results, setResults] = useState<Record<string, { error?: string; backupPath?: string; changed?: boolean }>>({});
+  const requestRef = useRef(0);
 
   const load = useCallback(async (targetProvider: SettingsProvider = provider) => {
+    const requestId = ++requestRef.current;
     setLoading(true);
     setLoadingError('');
     try {
       const next = await invoke<Settings>('get_model_settings', { provider: targetProvider });
+      if (requestId !== requestRef.current) return;
       setSettings(next);
       setDrafts(Object.fromEntries(next.roles.map(role => [role.key, { model: role.model, effort: role.effort }])));
       setResults({});
     } catch (error) {
+      if (requestId !== requestRef.current) return;
       setLoadingError(String(error));
     } finally {
-      setLoading(false);
+      if (requestId === requestRef.current) setLoading(false);
     }
   }, [provider]);
 
@@ -74,19 +78,9 @@ export function ModelSettings() {
         revision: role.revision,
       });
       const updated = response.settings;
-      setSettings(current => {
-        if (!current) return updated;
-        const savedRole = updated.roles.find(item => item.key === role.key);
-        if (!savedRole) return current;
-        return {
-          ...current,
-          models: updated.models,
-          catalogSource: updated.catalogSource,
-          catalogFetchedAt: updated.catalogFetchedAt,
-          warning: updated.warning,
-          roles: current.roles.map(item => item.key === role.key ? savedRole : item),
-        };
-      });
+      // Sync all returned roles (especially shared-file Antigravity revisions) while keeping
+      // unsaved drafts intact for every role other than the one just saved.
+      setSettings(updated);
       const savedRole = updated.roles.find(item => item.key === role.key);
       if (savedRole) setDrafts(current => ({ ...current, [role.key]: { model: savedRole.model, effort: savedRole.effort } }));
       setResults(current => ({ ...current, [role.key]: { changed: response.changed, backupPath: response.backupPath } }));

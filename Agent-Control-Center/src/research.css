@@ -6,8 +6,8 @@
 .team-nav.active small{color:var(--muted)}
 .research-strip{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:1px;background:var(--border);border:1px solid var(--border);border-radius:12px;overflow:hidden;margin:-20px 0 32px}
 .research-strip>div{background:var(--surface);padding:15px 14px;min-width:0}
-.research-strip span{display:block;font:700 9px 'Space Grotesk';letter-spacing:.11em;color:var(--faint)}
-.research-strip b{display:block;font:700 18px 'Space Grotesk';margin:8px 0 3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.research-strip span{display:block;font:700 9px 'Space Grotesk',system-ui,sans-serif;letter-spacing:.11em;color:var(--faint)}
+.research-strip b{display:block;font:700 18px 'Space Grotesk',system-ui,sans-serif;margin:8px 0 3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .research-strip small{display:block;color:var(--muted);font-size:9px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .research-strip .review-word{font-size:12px;color:var(--accent);margin-top:11px}
 .cards.research-cards{grid-template-columns:repeat(4,minmax(0,1fr))}

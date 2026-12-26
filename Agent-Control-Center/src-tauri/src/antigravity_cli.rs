@@ -131,6 +131,11 @@ impl AntigravityCliClient {
         if let Some(dead) = &state.dead {
             return Err(dead.clone());
         }
+        if state.threads.len() >= MAX_COMPLETED_TURNS {
+            if let Some(evict) = state.threads.keys().next().cloned() {
+                state.threads.remove(&evict);
+            }
+        }
         state.threads.insert(
             thread_id.clone(),
             ThreadSpec {
@@ -173,14 +178,27 @@ impl AntigravityCliClient {
             spec
         };
 
+        let remove_turn = |inner: &Arc<Inner>, id: &str| {
+            if let Ok(mut state) = inner.state.lock() {
+                state.turns.remove(id);
+            }
+        };
+
         let schema_path = std::env::temp_dir().join(format!(
             "acc-agy-schema-{}-{seq}.json",
             std::process::id()
         ));
-        let schema_bytes = serde_json::to_vec(&params.output_schema)
-            .map_err(|e| format!("Could not serialize output schema: {e}"))?;
-        fs::write(&schema_path, schema_bytes)
-            .map_err(|e| format!("Could not write temporary output schema: {e}"))?;
+        let schema_bytes = match serde_json::to_vec(&params.output_schema) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                remove_turn(&self.inner, &turn_id);
+                return Err(format!("Could not serialize output schema: {e}"));
+            }
+        };
+        if let Err(e) = fs::write(&schema_path, schema_bytes) {
+            remove_turn(&self.inner, &turn_id);
+            return Err(format!("Could not write temporary output schema: {e}"));
+        }
         let schema_guard = TempSchemaGuard(schema_path.clone());
 
         let turn_args = build_turn_args(
@@ -203,12 +221,40 @@ impl AntigravityCliClient {
             .stderr(Stdio::piped());
         hide_windows_console(&mut command);
 
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("Could not start Antigravity CLI (agy): {e}"))?;
-        let mut stdin = child.stdin.take().ok_or("Antigravity CLI has no stdin")?;
-        let stdout = child.stdout.take().ok_or("Antigravity CLI has no stdout")?;
-        let stderr = child.stderr.take().ok_or("Antigravity CLI has no stderr")?;
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                remove_turn(&self.inner, &turn_id);
+                return Err(format!("Could not start Antigravity CLI (agy): {e}"));
+            }
+        };
+        let mut stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                remove_turn(&self.inner, &turn_id);
+                return Err("Antigravity CLI has no stdin".into());
+            }
+        };
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                remove_turn(&self.inner, &turn_id);
+                return Err("Antigravity CLI has no stdout".into());
+            }
+        };
+        let stderr = match child.stderr.take() {
+            Some(stderr) => stderr,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                remove_turn(&self.inner, &turn_id);
+                return Err("Antigravity CLI has no stderr".into());
+            }
+        };
 
         let user_envelope = json!({
             "event": "user",
@@ -226,14 +272,21 @@ impl AntigravityCliClient {
         if let Err(error) = write_result {
             let _ = child.kill();
             let _ = child.wait();
+            remove_turn(&self.inner, &turn_id);
             return Err(error);
         }
 
-        self.inner
-            .active_children
-            .lock()
-            .map_err(lock_error)?
-            .insert(turn_id.clone(), child);
+        {
+            let mut active = self.inner.active_children.lock().map_err(lock_error)?;
+            if self.inner.shutting_down.load(Ordering::SeqCst) {
+                drop(active);
+                let _ = child.kill();
+                let _ = child.wait();
+                remove_turn(&self.inner, &turn_id);
+                return Err("Antigravity CLI runtime is shutting down".into());
+            }
+            active.insert(turn_id.clone(), child);
+        }
 
         let stderr_tail = StderrTail::new();
         let stderr_clone = stderr_tail.clone();
@@ -381,11 +434,16 @@ impl AntigravityCliClient {
 
     pub fn interrupt(&self, _thread_id: &str, turn_id: &str) -> Result<(), String> {
         if let Ok(mut state) = self.inner.state.lock() {
+            let mut marked = false;
             if let Some(turn) = state.turns.get_mut(turn_id) {
                 if turn.status.is_none() {
                     turn.status = Some("interrupted".into());
                     turn.error = Some("Antigravity turn was interrupted".into());
+                    marked = true;
                 }
+            }
+            if marked {
+                record_completed_turn(&mut state, turn_id);
             }
         }
         self.inner.changed.notify_all();
@@ -446,6 +504,26 @@ pub fn mode_for_role(role: &str) -> &'static str {
     }
 }
 
+fn strip_effort_suffix_if_present(model: &str) -> &str {
+    for suffix in ["-minimal", "-low", "-medium", "-high", "-xhigh"] {
+        if let Some(base) = model.strip_suffix(suffix) {
+            if !base.is_empty() {
+                return base;
+            }
+        }
+    }
+    model
+}
+
+fn has_nonempty_error(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => true,
+    }
+}
+
 pub fn build_turn_args(
     role: &str,
     schema_path: &Path,
@@ -464,11 +542,17 @@ pub fn build_turn_args(
         "--json-schema".into(),
         schema_path.as_os_str().to_os_string(),
     ];
+    let clean_effort = effort.map(str::trim).filter(|e| !e.is_empty());
     if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        let effective_model = if clean_effort.is_some() {
+            strip_effort_suffix_if_present(model)
+        } else {
+            model
+        };
         args.push("--model".into());
-        args.push(model.into());
+        args.push(effective_model.into());
     }
-    if let Some(effort) = effort.map(str::trim).filter(|e| !e.is_empty()) {
+    if let Some(effort) = clean_effort {
         args.push("--effort".into());
         args.push(effort.into());
     }
@@ -521,13 +605,8 @@ pub fn probe_binary_available() -> ProviderAvailability {
     match discover_antigravity_binary() {
         Ok(bin) => {
             let mut command = Command::new(&bin);
-            command
-                .arg("--version")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            hide_windows_console(&mut command);
-            match command.output() {
+            command.arg("--version");
+            match crate::runtime::run_command_with_timeout(&mut command, Duration::from_secs(5)) {
                 Ok(output) if output.status.success() => {
                     let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
                     let label = if version.is_empty() {
@@ -625,11 +704,12 @@ fn apply_ndjson_event(inner: &Arc<Inner>, thread_id: &str, turn_id: &str, msg: &
                     .or_else(|| tool_info.get("name").and_then(Value::as_str))
                     .unwrap_or("tool");
                 let params_obj = tool_info.get("parameters").unwrap_or(&Value::Null);
+                let tool_failed = has_nonempty_error(tool_info.get("error"));
                 let item = if tool_name == "run_command" {
                     json!({
                         "type": "commandExecution",
                         "command": params_obj.get("CommandLine").and_then(Value::as_str).unwrap_or(tool_name),
-                        "status": if tool_info.get("error").is_some() { "failed" } else if step_state == "DONE" { "completed" } else { "inProgress" },
+                        "status": if tool_failed { "failed" } else if step_state == "DONE" { "completed" } else { "inProgress" },
                     })
                 } else if matches!(tool_name, "write_file" | "edit_file" | "write_to_file" | "replace_file_content") {
                     let path = params_obj
@@ -640,14 +720,14 @@ fn apply_ndjson_event(inner: &Arc<Inner>, thread_id: &str, turn_id: &str, msg: &
                     json!({
                         "type": "fileChange",
                         "changes": if path.is_empty() { json!([]) } else { json!([{"path": path}]) },
-                        "status": if step_state == "DONE" { "completed" } else { "inProgress" },
+                        "status": if tool_failed { "failed" } else if step_state == "DONE" { "completed" } else { "inProgress" },
                     })
                 } else {
                     json!({
                         "type": "mcpToolCall",
                         "server": "antigravity",
                         "tool": tool_name,
-                        "status": if tool_info.get("error").is_some() { "failed" } else if step_state == "DONE" { "completed" } else { "inProgress" },
+                        "status": if tool_failed { "failed" } else if step_state == "DONE" { "completed" } else { "inProgress" },
                     })
                 };
                 let method = if step_state == "DONE" {
@@ -722,6 +802,7 @@ fn apply_ndjson_event(inner: &Arc<Inner>, thread_id: &str, turn_id: &str, msg: &
                     ("failed".to_owned(), Some(message))
                 }
             };
+            let mut applied = false;
             if let Some(turn) = state.turns.get_mut(turn_id) {
                 if let Some(usage) = result.get("usage") {
                     if let Some(input) = usage.get("input_tokens").and_then(Value::as_u64) {
@@ -731,25 +812,30 @@ fn apply_ndjson_event(inner: &Arc<Inner>, thread_id: &str, turn_id: &str, msg: &
                         turn.output_tokens = turn.output_tokens.max(output);
                     }
                 }
-                turn.structured_output = structured;
-                turn.status = Some(mapped_status.clone());
-                turn.error = err_msg.clone();
+                if turn.status.is_none() {
+                    turn.structured_output = structured;
+                    turn.status = Some(mapped_status.clone());
+                    turn.error = err_msg.clone();
+                    applied = true;
+                }
             }
-            record_completed_turn(&mut state, turn_id);
-            push_event_locked(
-                &mut state.events,
-                AppServerEvent {
-                    method: "turn/completed".into(),
-                    params: json!({
-                        "threadId": thread_id,
-                        "turn": {
-                            "id": turn_id,
-                            "status": mapped_status,
-                            "error": err_msg.map(|m| json!({"message": m})),
-                        }
-                    }),
-                },
-            );
+            if applied {
+                record_completed_turn(&mut state, turn_id);
+                push_event_locked(
+                    &mut state.events,
+                    AppServerEvent {
+                        method: "turn/completed".into(),
+                        params: json!({
+                            "threadId": thread_id,
+                            "turn": {
+                                "id": turn_id,
+                                "status": mapped_status,
+                                "error": err_msg.map(|m| json!({"message": m})),
+                            }
+                        }),
+                    },
+                );
+            }
         }
         _ => {}
     }
@@ -1066,5 +1152,29 @@ setInterval(() => {}, 1000);
             .wait_turn(&tu2.turn_id, Duration::from_secs(3))
             .unwrap();
         assert_eq!(res2.status, "interrupted");
+    }
+
+    #[test]
+    fn build_turn_args_normalizes_effort_suffix_and_null_tool_errors_are_not_failures() {
+        let args: Vec<String> = build_turn_args(
+            "coder",
+            Path::new("/tmp/schema.json"),
+            Some("gemini-4-neon-high"),
+            Some("xhigh"),
+            None,
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let model_idx = args.iter().position(|a| a == "--model").unwrap();
+        let effort_idx = args.iter().position(|a| a == "--effort").unwrap();
+        assert_eq!(args[model_idx + 1], "gemini-4-neon");
+        assert_eq!(args[effort_idx + 1], "xhigh");
+
+        assert!(!has_nonempty_error(None));
+        assert!(!has_nonempty_error(Some(&Value::Null)));
+        assert!(!has_nonempty_error(Some(&json!(""))));
+        assert!(!has_nonempty_error(Some(&json!("   "))));
+        assert!(has_nonempty_error(Some(&json!("boom"))));
     }
 }

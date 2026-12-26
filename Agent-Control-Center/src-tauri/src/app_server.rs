@@ -145,22 +145,12 @@ struct ThreadPolicy {
     writable: bool,
 }
 
+#[derive(Default)]
 struct SharedState {
     dead: Option<String>,
     events: VecDeque<AppServerEvent>,
     turns: HashMap<String, TurnState>,
     completed_turn_order: VecDeque<String>,
-}
-
-impl Default for SharedState {
-    fn default() -> Self {
-        Self {
-            dead: None,
-            events: VecDeque::new(),
-            turns: HashMap::new(),
-            completed_turn_order: VecDeque::new(),
-        }
-    }
 }
 
 struct Inner {
@@ -354,17 +344,20 @@ impl AppServerClient {
             .filter(|id| !id.is_empty())
             .ok_or("Codex thread/start returned no thread id")?
             .to_owned();
-        self.inner
-            .thread_policies
-            .lock()
-            .map_err(lock_error)?
-            .insert(
-                thread_id.clone(),
-                ThreadPolicy {
-                    cwd: cwd.to_owned(),
-                    writable,
-                },
-            );
+        let mut policies = self.inner.thread_policies.lock().map_err(lock_error)?;
+        if policies.len() >= MAX_COMPLETED_TURNS {
+            if let Some(evict) = policies.keys().next().cloned() {
+                policies.remove(&evict);
+            }
+        }
+        policies.insert(
+            thread_id.clone(),
+            ThreadPolicy {
+                cwd: cwd.to_owned(),
+                writable,
+            },
+        );
+        drop(policies);
         Ok(ThreadStartResult { thread_id })
     }
 
@@ -547,12 +540,12 @@ impl AppServerClient {
         if self.inner.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
-        // Close writer and terminate child BEFORE locking `state` so any blocked
-        // stdout reader exits instead of deadlocking shutdown.
+        // Terminate child BEFORE locking `writer` or `state` so any thread blocked on
+        // a full stdin pipe or stdout read breaks out instead of deadlocking shutdown.
+        reap_child(&self.inner, true);
         if let Ok(mut writer) = self.inner.writer.lock() {
             writer.take();
         }
-        reap_child(&self.inner, true);
         mark_dead(&self.inner, "Codex app-server was shut down".into());
     }
 
@@ -581,13 +574,12 @@ impl AppServerClient {
                 .map(|mut pending| pending.remove(&id));
             return Err(error);
         }
-        receive_response(receiver, timeout, method).map_err(|error| {
+        receive_response(receiver, timeout, method).inspect_err(|_| {
             let _ = self
                 .inner
                 .pending
                 .lock()
                 .map(|mut pending| pending.remove(&id));
-            error
         })
     }
 
@@ -628,13 +620,8 @@ pub fn probe_binary_available() -> ProviderAvailability {
     match discover_codex_binary() {
         Ok(bin) => {
             let mut command = Command::new(&bin);
-            command
-                .arg("--version")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            hide_windows_console(&mut command);
-            match command.output() {
+            command.arg("--version");
+            match crate::runtime::run_command_with_timeout(&mut command, Duration::from_secs(5)) {
                 Ok(output) if output.status.success() => {
                     let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
                     let label = if version.is_empty() {
